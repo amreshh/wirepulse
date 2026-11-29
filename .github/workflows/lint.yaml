@@ -12,7 +12,10 @@ name: lint
 #                summary and the pull request comment
 #   kubeconform  the Kubernetes manifests in deploy/
 #
-# Actions are pinned to commits; Dependabot keeps them current.
+# Actions are pinned to commits; Dependabot keeps them current. Tools are
+# release binaries checked against their SHA-256, rather than compiled, and
+# clippy restores the dependencies the ci workflow's cache job compiled on
+# main (see Caches in ci.yaml).
 on:
   workflow_call:
     inputs:
@@ -32,6 +35,12 @@ jobs:
   fmt:
     if: ${{ !inputs.code-passed }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: 0.1.33
+      # Of leptosfmt-0.1.33-x86_64-unknown-linux-musl.tar.gz (the release lists
+      # no checksums of its own).
+      SHA256: 92b7cee8d677ca3b31ccb47fe367a7d7a2c8a4c5da1f00e59fc362cc2b5c0dc8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,22 +49,26 @@ jobs:
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt
 
-      # Keeps the leptosfmt build below between runs.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
+      # A release binary: compiling it was most of this job whenever its
+      # cache was missing, which was every pull request's first run.
       - name: Install leptosfmt
-        run: cargo install leptosfmt --locked --version 0.1.33
+        run: |
+          file="leptosfmt-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSLO "https://github.com/bram209/leptosfmt/releases/download/${VERSION}/${file}"
+          echo "${SHA256}  ${file}" | sha256sum -c -
+          tar -xzf "$file" ./leptosfmt
 
       - name: rustfmt
         run: cargo fmt --all --check
 
       # The markup inside view! macros, which rustfmt leaves alone.
       - name: leptosfmt
-        run: leptosfmt --check frontend/src
+        run: ./leptosfmt --check frontend/src
 
   clippy:
     if: ${{ !inputs.code-passed }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,10 +79,16 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup target add wasm32-unknown-unknown
 
-      # Caches ~/.cargo and target/ between runs, keyed on Cargo.lock and the toolchain.
+      # The compiled dependencies, keyed on Cargo.lock and the toolchain, from
+      # the ci workflow's cache job on main: restored only, so nothing a pull
+      # request compiles is saved.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: clippy
+          save-if: false
 
-      # The frontend only runs in the browser, so it's checked for wasm on its own.
+      # The frontend only runs in the browser, so it's checked for wasm on its
+      # own. The ci workflow's cache job compiles the same (keep them in step).
       - name: Clippy
         run: |
           cargo clippy --locked -p backend -p common --all-targets -- -D warnings
@@ -77,6 +96,7 @@ jobs:
 
   typos:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,6 +106,7 @@ jobs:
 
   actionlint:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     env:
       VERSION: 1.7.12
       SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
@@ -105,6 +126,7 @@ jobs:
 
   hadolint:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -136,6 +158,7 @@ jobs:
 
   kubeconform:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     env:
       VERSION: 0.8.0
       SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883

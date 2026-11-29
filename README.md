@@ -273,7 +273,10 @@ cargo test -p common -p backend -p frontend   # unit tests + a fake hubble-relay
 cargo run -p backend -- --demo                # API on :8080
 (cd frontend && trunk serve)                  # UI on :8081 with hot reload, proxies /api
 leptosfmt frontend/src && cargo fmt --all     # formatting, as CI checks it
+cargo llvm-cov -p common -p backend -p frontend --open   # coverage, as in a pull request's comment
 ```
+
+The coverage needs `cargo install cargo-llvm-cov` and `rustup component add llvm-tools-preview`.
 
 ## Not done yet
 
