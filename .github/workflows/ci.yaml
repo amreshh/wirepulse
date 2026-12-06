@@ -704,8 +704,10 @@ jobs:
 
       # The commits of the pull requests merged since the previous release,
       # by area (.github/scripts/release-notes.sh), above GitHub's generated
-      # notes, which list only the pull requests. Without them (first
-      # release, or the script failed) the release still goes out.
+      # notes, which list the pull requests by title: only commits that say
+      # more than their pull request's title, so mostly none. Without them
+      # (none, the first release, or the script failed) the notes are
+      # GitHub's alone, and the release still goes out.
       - name: Release notes
         if: needs.plan.outputs.previous != ''
         continue-on-error: true

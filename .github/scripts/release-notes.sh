@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Release notes: the commits of the pull requests merged since the previous
 # release, grouped by area, as markdown on stdout. The release job in ci.yaml
-# puts them above GitHub's generated notes, which list only the pull
-# requests (one per release, as dev is squash-merged into main).
+# puts them above GitHub's generated notes, which list the pull requests by
+# their titles (one per release, as dev is squash-merged into main), so only
+# commits that say more than that are listed. With none (a pull request is
+# mostly one commit), it prints nothing.
 #
 #   .github/scripts/release-notes.sh <previous release tag> <release commit>
 #
@@ -18,7 +20,10 @@ here=$(dirname "$0")
 
 # Each commit on main since the previous release stands for the commits of
 # the pull request it merged, or for itself when it was pushed directly.
-# Merge commits (e.g. main merged into dev) are left out.
+# Merge commits (e.g. main merged into dev) are left out, and so are the
+# commits a pull request's title already says: none is listed when it has
+# just one, and not one whose subject is the title (give or take the version
+# markers).
 shas=()
 while read -r commit; do
   prs=$(gh api "repos/$repo/commits/$commit/pulls" --jq '.[] | select(.merged_at != null) | .number')
@@ -26,9 +31,15 @@ while read -r commit; do
     shas+=("$commit")
   fi
   for pr in $prs; do
+    title=$(gh api "repos/$repo/pulls/$pr" --jq .title)
     while read -r sha; do
       shas+=("$sha")
-    done < <(gh api --paginate "repos/$repo/pulls/$pr/commits" --jq '.[] | select((.parents | length) == 1) | .sha')
+    done < <(gh api --paginate "repos/$repo/pulls/$pr/commits" | jq -r -s --arg title "$title" '
+      def plain: gsub("\\s*#(minor|major)"; "") | gsub("^\\s+|\\s+$"; "");
+      [add[] | select((.parents | length) == 1)]
+      | select(length > 1) | .[]
+      | select((.commit.message | split("\n")[0] | plain) != ($title | plain))
+      | .sha')
   done
 done < <(git rev-list --reverse "$previous..$target")
 
