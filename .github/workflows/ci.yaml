@@ -19,7 +19,8 @@ name: ci
 #                  image the pull request tested, with the next version (see
 #                  below) set in it (same layers, nothing rebuilt), pushed as
 #                  :1.2.3, :1.2, :1 (built fresh only when there's none), a
-#                  git tag v1.2.3 and a GitHub Release with generated notes.
+#                  git tag v1.2.3 and a GitHub Release whose notes list what
+#                  changed, by area.
 #                  Alongside, the cache job keeps the Rust caches current for
 #                  pull requests (see Caches below)
 #   tag v1.2.3     every check, then :1.2.3, :1.2, :1 (manual; the tag must be
@@ -702,20 +703,21 @@ jobs:
           fetch-depth: 0 # the commits since the previous release
           persist-credentials: false
 
-      # The commits of the pull requests merged since the previous release,
-      # by area (.github/scripts/release-notes.sh), above GitHub's generated
-      # notes, which list the pull requests by title: only commits that say
-      # more than their pull request's title, so mostly none. Without them
-      # (none, the first release, or the script failed) the notes are
-      # GitHub's alone, and the release still goes out.
+      # What changed since the previous release, by area
+      # (.github/scripts/release-notes.sh): each pull request once, by its
+      # title, with those of its commits that say more. They're the release's
+      # notes, in place of GitHub's generated ones (the same pull requests, in
+      # one list), which are only used without them: the first release, or
+      # the script failed. Either way the release goes out.
       - name: Release notes
         if: needs.plan.outputs.previous != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PREVIOUS: ${{ needs.plan.outputs.previous }}
+          VERSION: v${{ needs.plan.outputs.version }}
         run: |
-          .github/scripts/release-notes.sh "$PREVIOUS" "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
+          .github/scripts/release-notes.sh "$PREVIOUS" "$GITHUB_SHA" "$VERSION" > "$RUNNER_TEMP/notes.md"
           cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
 
       # Tags created with GITHUB_TOKEN don't trigger workflows, so this won't rebuild.
@@ -724,7 +726,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: v${{ needs.plan.outputs.version }}
         run: |
-          notes=()
+          notes=(--generate-notes)
           if [ -s "$RUNNER_TEMP/notes.md" ]; then
             notes=(--notes-file "$RUNNER_TEMP/notes.md")
           fi
@@ -732,7 +734,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "$VERSION" \
-            --generate-notes "${notes[@]}"
+            "${notes[@]}"
 
   # main, after a merge with something to release: compiles what pull requests
   # compile, for the Rust caches they restore: the test job's (built for the
