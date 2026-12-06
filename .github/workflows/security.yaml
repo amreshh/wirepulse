@@ -43,7 +43,7 @@ jobs:
       - name: zizmor report
         id: report
         if: ${{ !github.event.pull_request.head.repo.fork }} # forks get a read-only token
-        uses: zizmorcore/zizmor-action@a818f16177a5395fc11d3c73577caabaa7119391 # v0.9.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           version: 1.32.0
 
@@ -58,7 +58,7 @@ jobs:
 
       # Fails on findings and marks them on the workflow lines.
       - name: zizmor
-        uses: zizmorcore/zizmor-action@a818f16177a5395fc11d3c73577caabaa7119391 # v0.9.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           version: 1.32.0
           advanced-security: false
