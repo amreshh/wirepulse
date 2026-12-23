@@ -7,6 +7,7 @@ mod flows;
 mod hosts;
 mod hubble;
 mod k8s;
+mod labels;
 mod memory;
 mod nodes;
 mod policy;

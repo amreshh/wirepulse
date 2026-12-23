@@ -99,8 +99,9 @@ One filter bar is shared by the map, the traffic panel, Flows and Endpoints:
 | any other word | names, IPs, DNS names, HTTP paths (`to-do-api` and `/search?q=x` too) |
 
 Several terms of one kind match any of them, different kinds must all match.
-Suggestions come from live data, and clicking a label anywhere adds it. The map
-hides what doesn't match (switchable in the View menu).
+Suggestions come from live data, and clicking a label anywhere adds it. A flow
+matches by the labels it had then, so `label=` also finds the flows of pods that
+are gone. The map hides what doesn't match (switchable in the View menu).
 
 ### Endpoints, policies and config
 
@@ -112,7 +113,8 @@ hides what doesn't match (switchable in the View menu).
   and `NetworkPolicy`, with what it does to ingress and egress, the pods it
   selects right now, and the YAML. Host-network pods that match the selector
   are listed apart, because these policies don't cover them. *Show on map*
-  highlights the selected pods.
+  highlights the selected pods. When a list can't be read, the last one stays,
+  with a note that says why.
 - **Config**: the `cilium-config` ConfigMap, searchable and grouped by topic,
   with a summary of the key settings and any `CiliumNodeConfig` overrides.
 
@@ -232,7 +234,9 @@ Everything it needs is read-only (see `deploy/wirepulse.yaml`):
   `networkpolicies`, `ciliumnodeconfigs`: get/list
 - the single `kube-system/cilium-config` ConfigMap: get
 
-If Kubernetes access fails, the map still works from flows alone.
+If Kubernetes access fails, the map still works from flows alone. The status in
+the top right corner says what's wrong (hover over it), and how many nodes
+hubble-relay can't reach: their flows are missing.
 
 ## How it works
 
@@ -243,7 +247,7 @@ Kubernetes API ──watch/list──▶  backend (axum, tonic, kube-rs)
                                   │ per-edge flow rates (EWMA)
                                   │ policy → pod selection
                                   ▼
-                       WebSocket: graph every 2 s, flows every 0.5 s
+                       WebSocket: graph changes every 2 s, flows every 0.5 s
                                   ▲ the page's filter and selection
                        REST: /api/policies /api/config /api/endpoints
                              /api/flows /api/flows/{id} /api/info
@@ -254,10 +258,12 @@ Kubernetes API ──watch/list──▶  backend (axum, tonic, kube-rs)
 ```
 common/    shared types + pure logic, unit-tested once, used on both sides:
            aggregation (pod → workload → namespace), label-selector matching,
-           deterministic layouts, the filter language (filter.rs, flow.rs)
+           deterministic layouts, the filter language (filter.rs, flow.rs),
+           what changed between two graphs (delta.rs)
 backend/   hubble.rs (relay client), k8s.rs (reflectors), policy.rs,
            endpoints.rs, config.rs, flows.rs (rates), feed.rs (what each
-           page gets), state.rs, api.rs, demo.rs
+           page gets), labels.rs (the flows' labels, each set kept once),
+           state.rs, api.rs, demo.rs
            proto/ = vendored Cilium v1.19.0 Hubble protos (compiled with
            protox, so no protoc needed)
 frontend/  Leptos app; store.rs keeps the flows, scene.rs is the canvas
@@ -285,9 +291,10 @@ Design notes:
   the flat map.
 - **Busy clusters.** The backend counts every flow but sends each page a
   sample: per half-second the newest 400, and up to 400 more that match its
-  filter and 400 in its selection. Policies and endpoints are only downloaded
-  when they changed (ETags). The canvas drops to ~25 fps above 1,500 connections
-  and stops animating above 3,000.
+  filter and 400 in its selection. A page gets the graph once, then what
+  changed; without pages it isn't built at all. Policies and endpoints are only
+  downloaded when they changed (ETags). The canvas drops to ~25 fps above 1,500
+  connections and stops animating above 3,000.
 
 ## Development
 

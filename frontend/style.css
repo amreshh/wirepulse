@@ -317,6 +317,8 @@ td { padding: 6px 10px; border-bottom: 1px solid rgba(48,54,61,.6); vertical-ali
   background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
 }
 
+.note.warn { color: var(--warn); border-color: var(--warn); white-space: pre-line; overflow-wrap: anywhere; }
+
 /* Drag handles that resize panels and columns (`widgets::grip`) */
 .side-grip, .details-grip, .col-grip { touch-action: none; cursor: col-resize; }
 .side-grip { flex: none; width: 7px; margin: 0 -4px 0 -3px; position: relative; z-index: 4; }

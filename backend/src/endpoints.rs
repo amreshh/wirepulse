@@ -5,7 +5,7 @@
 //! changes the API server sends, so a big cluster's endpoints aren't all sent
 //! again every few seconds. The view is rebuilt from that cache.
 
-use crate::state::{AppState, Inventory, JsonBody};
+use crate::state::{AppState, Inventory, JsonBody, Source};
 use common::flow::EpIndex;
 use common::{is_unresolved, EndpointDetail, EndpointInfo, EndpointsView};
 use futures::{FutureExt, StreamExt};
@@ -14,7 +14,7 @@ use kube::runtime::reflector::{self, Store};
 use kube::runtime::{watcher, WatchStreamExt};
 use kube::{Api, Client};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -41,17 +41,20 @@ pub async fn refresh_loop(client: Client, state: Arc<AppState>) {
     let mut tick = tokio::time::interval(REFRESH);
     loop {
         tick.tick().await;
+        let mut result = Ok(());
         if endpoints.is_none() {
-            endpoints = Watched::start(&client, "CiliumEndpoint", &["v2"], |_| {}).await;
+            match Watched::start(&client, "CiliumEndpoint", &["v2"], |_| {}).await {
+                Ok(w) => endpoints = w,
+                Err(e) => result = Err(e),
+            }
         }
         let watching = endpoints.is_some();
         match objects(&mut endpoints) {
             // CiliumEndpoints have the most detail: used whenever there are any.
             Some(objects) if !objects.is_empty() => {
                 slices = None;
-                let parsed =
-                    objects.into_iter().filter_map(|o| Some((parse_cep(&o)?, EndpointObject::Endpoint(o)))).collect();
-                store(&state, "CiliumEndpoint", parsed);
+                store(&state, "CiliumEndpoint", objects.into_iter().filter_map(parsed_cep).collect());
+                state.update_health(|h| h.fixed(Source::Endpoints));
                 continue;
             }
             // Not listed yet: wait for them rather than show the slices meanwhile.
@@ -59,23 +62,58 @@ pub async fn refresh_loop(client: Client, state: Arc<AppState>) {
             _ => {}
         }
         if slices.is_none() {
-            slices = Watched::start(&client, "CiliumEndpointSlice", &["v2", "v2alpha1"], |_| {}).await;
+            match Watched::start(&client, "CiliumEndpointSlice", &["v2", "v2alpha1"], |_| {}).await {
+                Ok(w) => slices = w,
+                Err(e) => result = result.and(Err(e)),
+            }
         }
         let watching = slices.is_some();
         match objects(&mut slices) {
-            Some(objects) => {
-                let parsed = objects
-                    .into_iter()
-                    .flat_map(|o| {
-                        parse_ces(&o).into_iter().map(move |(e, i)| (e, EndpointObject::SliceEntry(o.clone(), i)))
-                    })
-                    .collect();
-                store(&state, "CiliumEndpointSlice", parsed);
+            Some(objects) if !objects.is_empty() || result.is_ok() => {
+                store(&state, "CiliumEndpointSlice", objects.into_iter().flat_map(parsed_ces).collect());
             }
             None if watching => {}
-            None => store(&state, "", Vec::new()),
+            // Unreadable isn't the same as none: keep the ones we have.
+            _ if result.is_err() => store_again(&state),
+            _ => store(&state, "", Vec::new()),
+        }
+        state.update_health(|h| h.set(Source::Endpoints, result));
+    }
+}
+
+type Parsed = (EndpointInfo, EndpointObject);
+
+fn parsed_cep(o: Arc<DynamicObject>) -> Option<Parsed> {
+    Some((parse_cep(&o)?, EndpointObject::Endpoint(o)))
+}
+
+fn parsed_ces(o: Arc<DynamicObject>) -> Vec<Parsed> {
+    parse_ces(&o).into_iter().map(|(e, i)| (e, EndpointObject::SliceEntry(o.clone(), i))).collect()
+}
+
+/// Stores the endpoints there are once more, with the pods' workloads and
+/// labels as they are now.
+fn store_again(state: &AppState) {
+    let objects: Vec<EndpointObject> = state.endpoint_objects.read().unwrap().values().cloned().collect();
+    let mut source = "";
+    let mut parsed = Vec::with_capacity(objects.len());
+    let mut slices = HashSet::new();
+    for o in objects {
+        match o {
+            EndpointObject::Endpoint(o) => {
+                source = "CiliumEndpoint";
+                parsed.extend(parsed_cep(o));
+            }
+            // One slice is behind many endpoints.
+            EndpointObject::SliceEntry(o, _) => {
+                source = "CiliumEndpointSlice";
+                if slices.insert(Arc::as_ptr(&o)) {
+                    parsed.extend(parsed_ces(o));
+                }
+            }
         }
     }
+    store(state, source, parsed);
 }
 
 /// One kind of object, kept in memory and up to date by a kube-rs reflector.
@@ -95,14 +133,15 @@ impl Drop for Watched {
 
 impl Watched {
     /// Watches `kind` (group `cilium.io`) in the first of `versions` the API
-    /// server has. `None` when it has none of them, or they can't be listed.
+    /// server has; `None` when it has none of them. `Err` says why they can't
+    /// be listed.
     /// `slim` drops what the caller doesn't read before an object is cached.
     pub(crate) async fn start(
         client: &Client,
         kind: &'static str,
         versions: &[&str],
         slim: fn(&mut DynamicObject),
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>, String> {
         for version in versions {
             let ar = ApiResource::from_gvk(&GroupVersionKind::gvk("cilium.io", version, kind));
             let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
@@ -112,7 +151,7 @@ impl Watched {
                 Err(kube::Error::Api(s)) if s.is_not_found() => continue,
                 Err(e) => {
                     warn!(error = %e, kind, "listing failed");
-                    return None;
+                    return Err(format!("listing {kind}: {}", crate::k8s::reason(&e)));
                 }
             }
             // Listed objects come without apiVersion and kind, which the YAML view shows.
@@ -145,9 +184,9 @@ impl Watched {
             let watched = Self { store, failed, task };
             // So the caller can tell "there are none" from "not listed yet".
             let _ = tokio::time::timeout(FIRST_LIST_TIMEOUT, watched.store.wait_until_ready()).await;
-            return Some(watched);
+            return Ok(Some(watched));
         }
-        None
+        Ok(None)
     }
 }
 
@@ -185,7 +224,7 @@ impl EndpointObject {
 
 /// Saves the endpoints, filling in workloads and fallback labels from the
 /// pod inventory.
-pub fn store(state: &AppState, source: &str, parsed: Vec<(EndpointInfo, EndpointObject)>) {
+pub fn store(state: &AppState, source: &str, parsed: Vec<Parsed>) {
     let mut objects = HashMap::with_capacity(parsed.len());
     let mut endpoints = Vec::with_capacity(parsed.len());
     for (e, o) in parsed {
@@ -277,7 +316,7 @@ pub fn build_view(source: &str, mut endpoints: Vec<EndpointInfo>, inv: &Inventor
         }
     }
     endpoints.sort_by(|a, b| a.id.cmp(&b.id));
-    let have: std::collections::HashSet<&str> = endpoints.iter().map(|e| e.id.as_str()).collect();
+    let have: HashSet<&str> = endpoints.iter().map(|e| e.id.as_str()).collect();
     let pod_labels = inv
         .labels
         .iter()
@@ -389,6 +428,31 @@ mod tests {
 
     fn object(v: Value) -> DynamicObject {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn unreadable_endpoints_stay_as_they_were() {
+        let view = |s: &AppState| serde_json::from_slice::<EndpointsView>(&s.endpoints.read().unwrap().body).unwrap();
+        let cep = object(json!({
+            "apiVersion": "cilium.io/v2", "kind": "CiliumEndpoint",
+            "metadata": {"name": "web-1", "namespace": "shop"},
+            "status": {"identity": {"id": 7, "labels": ["k8s:app=web"]}}
+        }));
+        let ces = object(json!({
+            "apiVersion": "cilium.io/v2", "kind": "CiliumEndpointSlice", "metadata": {"name": "s"},
+            "namespace": "shop", "endpoints": [{"name": "a", "id": 1}, {"name": "b", "id": 1}]
+        }));
+        let s = AppState::new(false, 10);
+        store_again(&s);
+        assert!(view(&s).endpoints.is_empty(), "none read yet");
+        store(&s, "CiliumEndpoint", parsed_cep(Arc::new(cep)).into_iter().collect());
+        let before = view(&s);
+        store_again(&s);
+        assert_eq!((view(&s), before.endpoints.len()), (before, 1));
+        store(&s, "CiliumEndpointSlice", parsed_ces(Arc::new(ces)));
+        let before = view(&s);
+        store_again(&s);
+        assert_eq!((view(&s), before.endpoints.len()), (before, 2));
     }
 
     #[test]

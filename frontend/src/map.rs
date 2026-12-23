@@ -82,7 +82,7 @@ fn filter_graph(g: &Graph, filter: &Filter, ix: &EpIndex) -> Graph {
                 workload: &sw,
                 ip: &sip,
                 identity: sid,
-                labels: &labels[e.source.as_str()],
+                labels: if e.src_labels.is_empty() { &labels[e.source.as_str()] } else { &e.src_labels },
                 dns: "",
             },
             dst: EndpointRef {
@@ -90,7 +90,7 @@ fn filter_graph(g: &Graph, filter: &Filter, ix: &EpIndex) -> Graph {
                 workload: &dw,
                 ip: &dip,
                 identity: did,
-                labels: &labels[e.target.as_str()],
+                labels: if e.dst_labels.is_empty() { &labels[e.target.as_str()] } else { &e.dst_labels },
                 dns: "",
             },
             ports: ports.iter().map(|(p, n)| (p.as_str(), *n)).collect(),
@@ -1026,6 +1026,7 @@ mod tests {
             total_drops,
             ports: vec![port.into()],
             idle_secs,
+            ..Default::default()
         }
     }
 
@@ -1072,6 +1073,16 @@ mod tests {
         assert!(filtered("ns=pay").0.contains(&"pay/idle-1".to_string()));
         // Not when it's about flows: it has none.
         assert!(!filtered("ns=pay port=8080").0.contains(&"pay/idle-1".to_string()));
+    }
+
+    #[test]
+    fn nodes_and_addresses_match_by_their_flows_labels() {
+        let mut g = graph();
+        g.edges[1].target = "node:cp-1".into();
+        g.edges[1].dst_labels = vec!["reserved:kube-apiserver".into(), "reserved:remote-node".into()];
+        let edges = |f: &str| filter_graph(&g, &Filter::parse(f), &EpIndex::default()).edges.len();
+        assert_eq!(edges("to:label=reserved:kube-apiserver"), 1);
+        assert_eq!(edges("from:label=reserved:kube-apiserver"), 0);
     }
 
     #[test]

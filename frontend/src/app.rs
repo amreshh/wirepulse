@@ -12,7 +12,7 @@ use crate::ws;
 use common::aggregate::Level;
 use common::filter::Filter;
 use common::flow::{EpIndex, Scope};
-use common::{ConfigView, EndpointsView, FlowEvent, Graph, Info, PolicyInfo, Status};
+use common::{ConfigView, EndpointsView, Graph, Info, PolicyInfo, Status};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use send_wrapper::SendWrapper;
@@ -108,20 +108,6 @@ pub fn load_policies(ctx: Ctx) {
     });
 }
 
-/// Fetches the newest `n` flows the server has, for pools that just grew.
-fn backfill(ctx: Ctx, n: usize) {
-    spawn_local(async move {
-        match get_json::<Vec<FlowEvent>>(&format!("/api/flows?limit={n}")).await {
-            // Paused tables stay as they are.
-            Ok(flows) if !ctx.paused.get_untracked() => {
-                ctx.index.with_untracked(|ix| ctx.store.update(|s| s.backfill(flows, ix)));
-            }
-            Ok(_) => {}
-            Err(e) => leptos::logging::warn!("{e}"),
-        }
-    });
-}
-
 pub fn load_config(ctx: Ctx) {
     spawn_local(async move {
         match get_json::<ConfigView>("/api/config").await {
@@ -170,14 +156,12 @@ pub fn App() -> impl IntoView {
         let filter = ctx.parsed.get();
         ctx.index.with(|ix| ctx.store.update(|s| s.set_filter(filter, ix)));
     });
-    // A higher "Keep" also fetches the older flows the server still has.
+    // After a higher "Keep", the server sends the older flows it still has
+    // (`ws::watch`).
     Effect::new(move |prev: Option<usize>| {
         let n = keep.get();
         if prev.is_some_and(|p| p != n) {
             ctx.store.update(|s| s.set_limit(n));
-            if prev.is_some_and(|p| n > p) && !ctx.paused.get_untracked() {
-                backfill(ctx, n);
-            }
         }
         n
     });
@@ -258,11 +242,20 @@ fn StatusBar() -> impl IntoView {
     let ws_ok = Signal::derive(move || ctx.connected.get());
     let hubble_ok = Signal::derive(move || ctx.connected.get() && ctx.status.with(|s| s.hubble_connected));
     let k8s_ok = Signal::derive(move || ctx.connected.get() && ctx.status.with(|s| s.k8s_connected));
+    let missing = move || ctx.status.with(|s| if s.hubble_connected { s.unavailable_nodes } else { 0 });
     view! {
         <div class="status" title=move || ctx.status.with(|s| s.message.clone())>
             {move || ctx.status.with(|s| s.demo).then(|| view! { <span class="badge demo">"demo"</span> })}
             {dot("server", ws_ok)}
             {dot("hubble", hubble_ok)}
+            {move || {
+                (missing() > 0)
+                    .then(|| {
+                        let n = missing();
+                        let nodes = if n == 1 { "1 node".to_string() } else { format!("{n} nodes") };
+                        view! { <span class="badge warn">{format!("{nodes} missing")}</span> }
+                    })
+            }}
             {dot("k8s", k8s_ok)}
         </div>
     }

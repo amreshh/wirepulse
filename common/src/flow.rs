@@ -33,6 +33,16 @@ impl EpIndex {
         ix
     }
 
+    /// The labels of a flow's endpoint: those the flow came with (`own`),
+    /// which also fit a pod that is gone by now, else the current ones.
+    pub fn labels_or<'a>(&'a self, own: &'a [String], id: &str) -> Cow<'a, [String]> {
+        if own.is_empty() {
+            self.labels_for(id)
+        } else {
+            Cow::Borrowed(own)
+        }
+    }
+
     /// Labels for an id; reserved entities get their `reserved:` label.
     /// Borrowed when known: filters ask for every flow they check.
     pub fn labels_for(&self, id: &str) -> Cow<'_, [String]> {
@@ -67,12 +77,13 @@ impl Scope {
     }
 }
 
-/// Evaluates the filter against one flow.
-pub fn flow_matches(filter: &Filter, ix: &EpIndex, f: &FlowEvent) -> bool {
+/// Evaluates the filter against one flow. `src_own` and `dst_own` are the
+/// labels it came with (see [`EpIndex::labels_or`]).
+pub fn flow_matches(filter: &Filter, ix: &EpIndex, f: &FlowEvent, src_own: &[String], dst_own: &[String]) -> bool {
     if filter.is_empty() {
         return true;
     }
-    let (src_l, dst_l) = (ix.labels_for(&f.source), ix.labels_for(&f.destination));
+    let (src_l, dst_l) = (ix.labels_or(src_own, &f.source), ix.labels_or(dst_own, &f.destination));
     let r = FlowRef {
         src: EndpointRef {
             id: &f.source,
@@ -171,13 +182,34 @@ mod tests {
             pod_labels: [("kube-system/proxy".to_string(), vec!["k8s:app=proxy".to_string()])].into(),
             ..Default::default()
         });
-        let m = |filter: &str, src: &str| flow_matches(&Filter::parse(filter), &ix, &flow(src, "reserved:world"));
+        let m =
+            |filter: &str, src: &str| flow_matches(&Filter::parse(filter), &ix, &flow(src, "reserved:world"), &[], &[]);
         assert!(m("label=app=web", "shop/web-1"));
         assert!(m("label=app=web", "shop/identity:777"), "a flow without the pod has its identity's labels");
         assert!(m("label=app=proxy", "kube-system/proxy"));
         assert!(m("label=reserved:world", "shop/web-1"));
         assert!(!m("label=app=db", "shop/web-1"));
         assert!(m("", "anything"));
+    }
+
+    #[test]
+    fn a_flow_keeps_its_own_labels() {
+        let labels = |l: &[&str]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        let ix = EpIndex { labels: [("shop/web-1".into(), labels(&["k8s:app=new"]))].into(), ..Default::default() };
+        let web = labels(&["k8s:app=web"]);
+        let m = |filter: &str, dst: &str, own: &[&str]| {
+            flow_matches(&Filter::parse(filter), &ix, &flow("shop/web-1", dst), &web, &labels(own))
+        };
+        // What the pod had then, not what it has now.
+        assert!(m("label=app=web", "shop/db-0", &[]));
+        assert!(!m("label=app=new", "shop/db-0", &[]));
+        assert!(!m("!label=app=web", "shop/db-0", &[]));
+        // A node's address keeps Cilium's labels, though the flow names the node.
+        let cp = ["reserved:kube-apiserver", "reserved:remote-node"];
+        assert!(m("to:label=reserved:kube-apiserver", "node:cp-1", &cp));
+        assert!(m("to:label=cidr:1.1.1.1/32", "reserved:world", &["cidr:1.1.1.1/32", "reserved:world-ipv4"]));
+        // The id is a label too: dual-stack clusters say world-ipv4.
+        assert!(m("to:label=reserved:world", "reserved:world", &["reserved:world-ipv4"]));
     }
 
     #[test]

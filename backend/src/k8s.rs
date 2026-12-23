@@ -46,13 +46,23 @@ pub async fn run_inventory(client: Client, state: Arc<AppState>) {
         return;
     }
     info!(pods = pods.state().len(), "kubernetes inventory ready");
-    state.update_health(|h| h.k8s_ready = true);
 
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
         tick.tick().await;
-        let inv = build_inventory(&pods.state(), &nss.state());
+        let inv = build_inventory(&pods.state(), &nss.state(), state.cluster_name().as_deref());
         *state.inventory.write().unwrap() = inv;
+        // Only now: the policies wait for it to look for their pods.
+        state.update_health(|h| h.k8s_ready = true);
+    }
+}
+
+/// What went wrong, for the status: the API server's own words when it
+/// answered, without the rest of the answer.
+pub fn reason(e: &kube::Error) -> String {
+    match e {
+        kube::Error::Api(s) if !s.message.is_empty() => s.message.clone(),
+        e => e.to_string(),
     }
 }
 
@@ -128,13 +138,14 @@ fn slim_pod(p: &mut Pod) {
     p.status = p.status.take().map(|s| PodStatus { phase: s.phase, pod_ip: s.pod_ip, ..PodStatus::default() });
 }
 
-pub fn build_inventory(pods: &[Arc<Pod>], namespaces: &[Arc<Namespace>]) -> Inventory {
+/// `cluster` is Cilium's name for the cluster, when it's known.
+pub fn build_inventory(pods: &[Arc<Pod>], namespaces: &[Arc<Namespace>], cluster: Option<&str>) -> Inventory {
     let ns_labels: HashMap<String, BTreeMap<String, String>> =
         namespaces.iter().map(|n| (n.name_any(), n.labels().clone())).collect();
     let mut inv = Inventory::default();
     for p in pods {
         let Some(node) = pod_node(p) else { continue };
-        inv.labels.insert(node.id.clone(), policy_labels(p, ns_labels.get(&node.namespace)));
+        inv.labels.insert(node.id.clone(), policy_labels(p, ns_labels.get(&node.namespace), cluster));
         if p.spec.as_ref().and_then(|s| s.host_network) == Some(true) {
             inv.host_network.insert(node.id.clone());
         }
@@ -192,12 +203,19 @@ pub fn workload_of(p: &Pod) -> String {
 
 /// Pod labels plus the synthetic labels Cilium adds to every endpoint, so
 /// selectors such as `k8s:io.kubernetes.pod.namespace: shop` match.
-pub fn policy_labels(p: &Pod, ns_labels: Option<&BTreeMap<String, String>>) -> BTreeMap<String, String> {
+pub fn policy_labels(
+    p: &Pod,
+    ns_labels: Option<&BTreeMap<String, String>>,
+    cluster: Option<&str>,
+) -> BTreeMap<String, String> {
     let mut l = p.labels().clone();
     let ns = p.meta().namespace.clone().unwrap_or_default();
     let sa = p.spec.as_ref().and_then(|s| s.service_account_name.clone()).unwrap_or_else(|| "default".into());
     l.insert("io.kubernetes.pod.namespace".into(), ns);
     l.insert("io.cilium.k8s.policy.serviceaccount".into(), sa);
+    if let Some(c) = cluster {
+        l.insert("io.cilium.k8s.policy.cluster".into(), c.into());
+    }
     if let Some(nl) = ns_labels {
         for (k, v) in nl {
             l.insert(format!("io.cilium.k8s.namespace.labels.{k}"), v.clone());
@@ -234,6 +252,13 @@ mod tests {
     }
 
     #[test]
+    fn reasons_are_short() {
+        let status = |m: &str| Box::new(kube::core::Status::failure(m, "Forbidden").with_code(403));
+        assert_eq!(reason(&kube::Error::Api(status("pods is forbidden: no"))), "pods is forbidden: no");
+        assert!(!reason(&kube::Error::Api(status(""))).is_empty());
+    }
+
+    #[test]
     fn workloads() {
         assert_eq!(workload_of(&pod("api-5d8f-abcde", "ReplicaSet", "api-5d8f", Some("5d8f"))), "Deployment/api");
         assert_eq!(workload_of(&pod("db-0", "StatefulSet", "db", None)), "StatefulSet/db");
@@ -244,10 +269,12 @@ mod tests {
     fn synthetic_labels() {
         let p = pod("db-0", "StatefulSet", "db", None);
         let nl: BTreeMap<_, _> = [("team".to_string(), "core".to_string())].into();
-        let l = policy_labels(&p, Some(&nl));
+        let l = policy_labels(&p, Some(&nl), Some("prod"));
         assert_eq!(l["io.kubernetes.pod.namespace"], "shop");
         assert_eq!(l["io.cilium.k8s.namespace.labels.team"], "core");
         assert_eq!(l["io.cilium.k8s.policy.serviceaccount"], "default");
+        assert_eq!(l["io.cilium.k8s.policy.cluster"], "prod");
+        assert!(!policy_labels(&p, None, None).contains_key("io.cilium.k8s.policy.cluster"), "not known yet");
     }
 
     fn watch_error() -> Result<watcher::Event<Pod>, watcher::Error> {
@@ -315,9 +342,9 @@ mod tests {
             conditions: Some(vec![PodCondition::default()]),
             ..Default::default()
         });
-        let before = build_inventory(&[Arc::new(p.clone())], &[]);
+        let before = build_inventory(&[Arc::new(p.clone())], &[], None);
         slim_pod(&mut p);
-        let after = build_inventory(&[Arc::new(p.clone())], &[]);
+        let after = build_inventory(&[Arc::new(p.clone())], &[], None);
         assert_eq!(before.nodes, after.nodes);
         assert_eq!(before.labels, after.labels);
         assert_eq!(before.host_network, after.host_network);

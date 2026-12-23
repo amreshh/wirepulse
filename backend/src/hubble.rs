@@ -1,12 +1,17 @@
 //! Streams flows from hubble-relay (Observer.GetFlows, follow mode).
 
 use crate::proto::flow::{self, layer4, layer7, Endpoint};
-use crate::proto::observer::{get_flows_response::ResponseTypes, observer_client::ObserverClient, GetFlowsRequest};
+use crate::proto::observer::{
+    get_flows_response::ResponseTypes, observer_client::ObserverClient, GetFlowsRequest, ServerStatusRequest,
+};
+use crate::proto::relay::NodeState;
 use crate::state::{now_ms, AppState, Source};
 use common::{EndpointDetail, FlowDetail, FlowEvent, L7Detail, Verdict};
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
-use tonic::transport::Endpoint as GrpcEndpoint;
+use tokio::sync::Notify;
+use tonic::transport::{Channel, Endpoint as GrpcEndpoint};
 use tracing::{info, warn};
 
 /// Flows requested from Hubble's ring buffer on connect, to fill the table.
@@ -16,8 +21,14 @@ const BACKFILL: u64 = 500;
 const MAX_RESUME_AGE_MS: i64 = 60_000;
 /// Resume a little early: nodes report with some delay, so flows stamped
 /// just before the newest one we have may not have reached us yet. Repeats
-/// are dropped by UUID.
+/// are dropped by UUID (see `AppState::ingest`).
 const RESUME_OVERLAP_MS: i64 = 2_000;
+
+/// How often to ask hubble-relay which nodes it can't reach, the least time
+/// between two times, and how long it may take to answer.
+const NODES_REFRESH: Duration = Duration::from_secs(25);
+const NODES_PAUSE: Duration = Duration::from_secs(5);
+const NODES_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -38,12 +49,16 @@ pub async fn run(addr: String, state: Arc<AppState>) {
         match stream(&addr, &state, &mut connected).await {
             Ok(()) => {
                 info!("hubble stream ended, reconnecting");
-                state.update_health(|h| h.hubble_connected = false);
+                state.update_health(|h| {
+                    h.hubble_connected = false;
+                    h.unavailable_nodes(0, &[]);
+                });
             }
             Err(e) => {
                 warn!(error = format!("{e:#}"), %addr, "hubble-relay unavailable");
                 state.update_health(|h| {
                     h.hubble_connected = false;
+                    h.unavailable_nodes(0, &[]);
                     h.problem(Source::Hubble, format!("hubble-relay ({addr}): {e:#}"));
                 });
             }
@@ -68,27 +83,65 @@ async fn stream(addr: &str, state: &AppState, connected: &mut bool) -> anyhow::R
         .connect()
         .await?;
     let mut client = ObserverClient::new(channel).max_decoding_message_size(16 * 1024 * 1024);
-    let (newest, seen) = state.seen_flows();
-    let mut stream = client.get_flows(request(newest, now_ms())).await?.into_inner();
+    let request = request(state.newest_flow_time(), now_ms());
+    let mut stream = client.get_flows(request).await?.into_inner();
     *connected = true;
     info!(%addr, "connected to hubble-relay");
     state.update_health(|h| {
         h.hubble_connected = true;
         h.fixed(Source::Hubble);
     });
-    while let Some(resp) = stream.message().await? {
-        match resp.response_types {
-            // After a reconnect the relay repeats flows we already have.
-            Some(ResponseTypes::Flow(f)) if !f.uuid.is_empty() && seen.contains(&f.uuid) => {}
-            Some(ResponseTypes::Flow(f)) => state.ingest(convert(&f)),
-            Some(ResponseTypes::LostEvents(l)) => {
-                tracing::debug!(lost = l.num_events_lost, "hubble lost events");
-                state.hubble_lost(l.num_events_lost);
+    let nodes_changed = Notify::new();
+    let follow = async {
+        while let Some(resp) = stream.message().await? {
+            match resp.response_types {
+                Some(ResponseTypes::Flow(f)) => state.ingest(convert(&f)),
+                Some(ResponseTypes::LostEvents(l)) => {
+                    tracing::debug!(lost = l.num_events_lost, "hubble lost events");
+                    state.hubble_lost(l.num_events_lost);
+                }
+                Some(ResponseTypes::NodeStatus(n)) => {
+                    let what = NodeState::try_from(n.state_change).unwrap_or_default();
+                    if matches!(what, NodeState::NodeUnavailable | NodeState::NodeError) {
+                        warn!(nodes = n.node_names.join(", "), message = n.message, "hubble-relay: {what:?}");
+                    }
+                    nodes_changed.notify_one();
+                }
+                _ => {}
             }
-            _ => {}
         }
+        Ok(())
+    };
+    tokio::select! {
+        ended = follow => ended,
+        never = watch_nodes(client.clone(), state, &nodes_changed) => match never {},
     }
-    Ok(())
+}
+
+/// Keeps `Status` up to date on the nodes hubble-relay can't reach. In the
+/// flow stream it only says so when the stream starts, or when a node fails,
+/// and never that a node is back. So it's asked, also when nothing changed.
+async fn watch_nodes(mut client: ObserverClient<Channel>, state: &AppState, changed: &Notify) -> Infallible {
+    loop {
+        check_nodes(&mut client, state).await;
+        // The relay asks every node in turn: not too often.
+        tokio::time::sleep(NODES_PAUSE).await;
+        let _ = tokio::time::timeout(NODES_REFRESH, changed.notified()).await;
+    }
+}
+
+async fn check_nodes(client: &mut ObserverClient<Channel>, state: &AppState) {
+    let status = tokio::time::timeout(NODES_TIMEOUT, client.server_status(ServerStatusRequest {})).await;
+    match status {
+        Ok(Ok(r)) => {
+            let r = r.into_inner();
+            // Not set: not a relay, or too old to say.
+            let n = r.num_unavailable_nodes.unwrap_or_default();
+            state.update_health(|h| h.unavailable_nodes(n, &r.unavailable_nodes));
+        }
+        Ok(Err(e)) => tracing::debug!(error = %e, "hubble-relay status failed"),
+        Err(_) => tracing::debug!("hubble-relay status timed out"),
+    }
 }
 
 /// The first connection fills the table with the last `BACKFILL` flows; a
@@ -379,6 +432,8 @@ pub fn convert(f: &flow::Flow) -> FlowDetail {
         src_port,
         src_identity: source.identity,
         dst_identity: destination.identity,
+        src_label_set: 0,
+        dst_label_set: 0,
         tcp_flags: flags,
         latency_ms: l7_detail.as_ref().map_or(0.0, |d| d.latency_ms as f32),
         trace_point,
@@ -422,8 +477,11 @@ mod relay_tests {
 
     /// Streams the same two flows on every call (as a relay replaying its
     /// buffer would), plus a new one from the second call on.
+    #[derive(Default)]
     struct FakeRelay {
         requests: Arc<Mutex<Vec<GetFlowsRequest>>>,
+        /// Whether it was asked for its status.
+        asked: std::sync::atomic::AtomicBool,
     }
 
     fn ep(ns: &str, pod: &str, labels: &[&str], workload: &str) -> Endpoint {
@@ -539,8 +597,33 @@ mod relay_tests {
             &self,
             _: Request<ServerStatusRequest>,
         ) -> Result<Response<ServerStatusResponse>, Status> {
-            Err(Status::unimplemented("fake"))
+            // Unreachable at first, then back.
+            let first = !self.asked.swap(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(Response::new(ServerStatusResponse {
+                num_unavailable_nodes: Some(first.into()),
+                unavailable_nodes: if first { vec!["worker-2".into()] } else { vec![] },
+                ..Default::default()
+            }))
         }
+    }
+
+    #[tokio::test]
+    async fn tells_which_nodes_the_relay_cannot_reach() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ObserverServer::new(FakeRelay::default()))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let state = crate::state::AppState::new(false, 10);
+        let mut client = ObserverClient::connect(format!("http://{addr}")).await.unwrap();
+        check_nodes(&mut client, &state).await;
+        let status = state.status.read().unwrap().clone();
+        assert_eq!(status.unavailable_nodes, 1);
+        assert_eq!(status.message, "hubble-relay can't reach 1 node, whose flows are missing: worker-2");
+        check_nodes(&mut client, &state).await;
+        assert_eq!(state.status.read().unwrap().unavailable_nodes, 0);
     }
 
     #[tokio::test]
@@ -550,7 +633,7 @@ mod relay_tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(ObserverServer::new(FakeRelay { requests: requests.clone() }))
+                .add_service(ObserverServer::new(FakeRelay { requests: requests.clone(), ..Default::default() }))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
 

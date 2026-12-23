@@ -1,3 +1,4 @@
+use crate::delta::GraphDelta;
 use crate::flow::Skipped;
 use serde::{Deserialize, Serialize};
 
@@ -105,7 +106,7 @@ pub struct Node {
 }
 
 /// Directed traffic between two nodes, aggregated from Hubble flows.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Edge {
     pub source: String,
     pub target: String,
@@ -119,6 +120,12 @@ pub struct Edge {
     pub ports: Vec<String>,
     /// Seconds since the last flow on this edge.
     pub idle_secs: u32,
+    /// The labels Hubble gave an end that isn't a pod (`cidr:10.0.0.0/8`,
+    /// `reserved:kube-apiserver`), the last few: its id doesn't tell them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub src_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dst_labels: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -206,6 +213,12 @@ pub struct FlowEvent {
     pub src_identity: u32,
     #[serde(default)]
     pub dst_identity: u32,
+    /// Which labels the endpoints had (see [`LabelUpdate`]); 0 when Hubble
+    /// sent none.
+    #[serde(default)]
+    pub src_label_set: u64,
+    #[serde(default)]
+    pub dst_label_set: u64,
     /// e.g. `SYN ACK`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tcp_flags: String,
@@ -282,13 +295,42 @@ pub struct Status {
     /// instance starts its tables over instead of mixing up two runs' ids.
     #[serde(default)]
     pub instance: u64,
+    /// Why the policies, or some kinds of them, can't be read; empty when
+    /// they can.
+    #[serde(default)]
+    pub policy_problem: String,
+    /// Nodes hubble-relay can't reach: their flows are missing.
+    #[serde(default)]
+    pub unavailable_nodes: u32,
 }
+
+/// The labels behind the label sets in flows (`FlowEvent::src_label_set`).
+/// Most flows share a few sets, so each page gets a set once, before the
+/// first flow that has it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LabelUpdate {
+    pub sets: Vec<(u64, Vec<String>)>,
+    /// Sets no flow on the server has any more. It sends them again before it
+    /// uses them again, so the page can forget them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<u64>,
+}
+
+/// What a page asks for in the WebSocket's `protocol`: from this version on
+/// it understands `GraphDelta` and `Labels`. A page from an older server that
+/// is still open asks for nothing, and gets whole graphs.
+pub const WS_PROTOCOL: u32 = 2;
 
 /// Everything the backend pushes over the WebSocket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum ServerMsg {
+    /// The whole graph, for the deltas to start from.
     Graph(Graph),
+    /// What changed since the last graph or delta.
+    GraphDelta(GraphDelta),
+    Labels(LabelUpdate),
     /// New flows, oldest first.
     Flows(Vec<FlowEvent>),
     /// Flows from the server's history that match what the page just started

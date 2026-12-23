@@ -1,7 +1,7 @@
 //! Cilium agent configuration: the `cilium-config` ConfigMap plus any
 //! `CiliumNodeConfig` overrides.
 
-use crate::state::AppState;
+use crate::state::{AppState, Source};
 use common::selector::LabelSelector;
 use common::{config_category, ConfigEntry, ConfigView, NodeConfigOverride};
 use k8s_openapi::api::core::v1::ConfigMap;
@@ -26,32 +26,32 @@ pub async fn refresh_loop(client: Client, state: Arc<AppState>, namespace: Strin
             }
         };
         let overrides = load_node_configs(&client).await;
+        let problem = overrides.as_ref().map(|_| ()).map_err(|e| format!("listing CiliumNodeConfig: {e}"));
+        // A list that fails doesn't mean that the overrides are gone.
+        let overrides = overrides.unwrap_or_else(|_| state.config.read().unwrap().overrides.clone());
+        state.update_health(|h| h.set(Source::NodeConfigs, problem));
         *state.config.write().unwrap() = build_view(format!("{namespace}/{name}"), &data, overrides);
     }
 }
 
-async fn load_node_configs(client: &Client) -> Vec<NodeConfigOverride> {
+async fn load_node_configs(client: &Client) -> Result<Vec<NodeConfigOverride>, String> {
     // CiliumNodeConfig moved from v2alpha1 to v2; try the newer one first.
     for version in ["v2", "v2alpha1"] {
         let ar = ApiResource::from_gvk(&GroupVersionKind::gvk("cilium.io", version, "CiliumNodeConfig"));
         let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
         match api.list(&ListParams::default()).await {
             Ok(list) => {
-                return list
-                    .items
-                    .iter()
-                    .filter_map(|o| serde_json::to_value(o).ok())
-                    .filter_map(|v| parse_node_config(&v))
-                    .collect()
+                let objects = list.items.iter().filter_map(|o| serde_json::to_value(o).ok());
+                return Ok(objects.filter_map(|v| parse_node_config(&v)).collect());
             }
             Err(kube::Error::Api(s)) if s.is_not_found() => continue,
             Err(e) => {
                 warn!(error = %e, "listing CiliumNodeConfig failed");
-                return Vec::new();
+                return Err(crate::k8s::reason(&e));
             }
         }
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 pub fn build_view(source: String, data: &BTreeMap<String, String>, overrides: Vec<NodeConfigOverride>) -> ConfigView {

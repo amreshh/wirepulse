@@ -636,6 +636,7 @@ mod tests {
             total_drops: 0,
             ports: vec![],
             idle_secs: 0,
+            ..Default::default()
         }
     }
 

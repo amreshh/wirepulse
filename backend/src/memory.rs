@@ -31,10 +31,13 @@ pub fn fit(history: u32, budget: Option<usize>) -> u32 {
     history.min(most.max(1))
 }
 
-/// Roughly the memory a flow takes: the struct and its text.
+/// Roughly the memory a flow takes: the struct and its text. The labels count
+/// in full, though flows share them: rather too much than too little.
 pub fn flow_size(d: &FlowDetail) -> usize {
     // What an allocation costs on top of its content.
     const ALLOC: usize = 16;
+    // Its UUID's place among those already seen.
+    const SEEN: usize = 32;
     let text = |s: &String| if s.is_empty() { 0 } else { s.len() + ALLOC };
     let texts = |v: &Vec<String>| v.iter().map(|s| size_of::<String>() + text(s)).sum::<usize>();
     let side = |e: &EndpointDetail| {
@@ -58,6 +61,7 @@ pub fn flow_size(d: &FlowDetail) -> usize {
             + texts(&l.dns_cnames)
     });
     size_of::<FlowDetail>()
+        + SEEN
         + event.into_iter().map(text).sum::<usize>()
         + [&e.policies, &d.allowed_by, &d.denied_by].into_iter().map(texts).sum::<usize>()
         + side(&d.source)

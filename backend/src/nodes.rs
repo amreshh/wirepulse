@@ -43,7 +43,7 @@ pub async fn refresh_loop(client: Client, state: Arc<AppState>) {
     loop {
         tick.tick().await;
         if watched.is_none() && round.is_multiple_of(RETRY_ROUNDS) {
-            watched = Watched::start(&client, "CiliumNode", &["v2"], slim).await;
+            watched = Watched::start(&client, "CiliumNode", &["v2"], slim).await.unwrap_or(None);
         }
         round = round.wrapping_add(1);
         if let Some(objects) = objects(&mut watched) {

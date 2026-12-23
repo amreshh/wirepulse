@@ -314,20 +314,22 @@ pub fn split_label(label: &str) -> (Option<&str>, &str, Option<&str>) {
 }
 
 fn label_matches(want_key: &str, want_value: Option<&str>, labels: &[String]) -> bool {
+    labels.iter().any(|l| label_is(want_key, want_value, l))
+}
+
+fn label_is(want_key: &str, want_value: Option<&str>, label: &str) -> bool {
     let (want_src, want_key, _) = split_label(want_key);
-    labels.iter().any(|l| {
-        let (src, key, value) = split_label(l);
-        let src_ok = match want_src {
-            None | Some("any") => true,
-            Some(w) => src == Some(w),
-        };
-        src_ok
-            && key == want_key
-            && match want_value {
-                None => true,
-                Some(w) => value.is_some_and(|v| glob(w, v)),
-            }
-    })
+    let (src, key, value) = split_label(label);
+    let src_ok = match want_src {
+        None | Some("any") => true,
+        Some(w) => src == Some(w),
+    };
+    src_ok
+        && key == want_key
+        && match want_value {
+            None => true,
+            Some(w) => value.is_some_and(|v| glob(w, v)),
+        }
 }
 
 /// What a filter needs to know about one endpoint.
@@ -375,7 +377,12 @@ pub struct FlowRef<'a> {
 
 fn endpoint_matches(kind: &Kind, e: &EndpointRef) -> bool {
     match kind {
-        Kind::Label { key, value } => label_matches(key, value.as_deref(), e.labels),
+        Kind::Label { key, value } => {
+            // `reserved:world` is a label as well, also when Hubble was more
+            // specific (`reserved:world-ipv4`, `cidr:...`).
+            label_matches(key, value.as_deref(), e.labels)
+                || (e.id.starts_with("reserved:") && label_is(key, value.as_deref(), e.id))
+        }
         Kind::Pod(p) => {
             if p.starts_with(crate::model::NODE_PREFIX) {
                 glob(p, e.id)

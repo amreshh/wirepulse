@@ -9,6 +9,9 @@ const EDGE_TTL: Duration = Duration::from_secs(300);
 const MAX_PORTS: usize = 6;
 /// Where Linux starts to pick clients' ports from.
 const FIRST_CLIENT_PORT: u32 = 32768;
+/// Labels kept for an end of an edge that isn't a pod: the last few, as
+/// `world` has one for every CIDR and DNS name a policy mentions.
+const MAX_LABELS: usize = 16;
 /// Weight of the newest sample in the exponential moving average.
 const ALPHA: f32 = 0.4;
 
@@ -21,6 +24,24 @@ struct Acc {
     rate_drop: f32,
     ports: BTreeSet<String>,
     last_seen: Instant,
+    from_labels: Vec<String>,
+    to_labels: Vec<String>,
+}
+
+/// Adds the labels of `id` to `kept`, unless it's a pod: the pages know the
+/// pods' labels.
+fn keep_labels(kept: &mut Vec<String>, id: &str, labels: &[String]) {
+    if id.contains('/') {
+        return;
+    }
+    for l in labels {
+        if !kept.contains(l) {
+            if kept.len() >= MAX_LABELS {
+                kept.remove(0);
+            }
+            kept.push(l.clone());
+        }
+    }
 }
 
 pub struct FlowAggregator {
@@ -38,7 +59,8 @@ impl Default for FlowAggregator {
 }
 
 impl FlowAggregator {
-    pub fn record(&mut self, ev: &FlowEvent) {
+    /// Counts a flow; `src_labels` and `dst_labels` are its endpoints'.
+    pub fn record(&mut self, ev: &FlowEvent, src_labels: &[String], dst_labels: &[String]) {
         let dropped = matches!(ev.verdict, Verdict::Dropped | Verdict::Error);
         let reply = ev.is_reply.unwrap_or_else(|| self.looks_like_reply(ev));
         // Replies would draw every connection twice, in both directions. A
@@ -64,7 +86,12 @@ impl FlowAggregator {
             rate_drop: 0.0,
             ports: BTreeSet::new(),
             last_seen: Instant::now(),
+            from_labels: Vec::new(),
+            to_labels: Vec::new(),
         });
+        let (from_labels, to_labels) = if reply { (dst_labels, src_labels) } else { (src_labels, dst_labels) };
+        keep_labels(&mut acc.from_labels, from, from_labels);
+        keep_labels(&mut acc.to_labels, to, to_labels);
         if dropped {
             acc.drop += 1;
         } else {
@@ -133,18 +160,22 @@ impl FlowAggregator {
 
     /// The current edges, with the rates from the last `tick`.
     pub fn edges(&self) -> Vec<Edge> {
+        // More digits only make the messages longer.
+        let round = |rate: f32| (rate * 1000.0).round() / 1000.0;
         let now = Instant::now();
         self.edges
             .iter()
             .map(|((s, t), a)| Edge {
                 source: s.clone(),
                 target: t.clone(),
-                flows_per_sec: a.rate_fwd,
-                drops_per_sec: a.rate_drop,
+                flows_per_sec: round(a.rate_fwd),
+                drops_per_sec: round(a.rate_drop),
                 total_flows: a.fwd,
                 total_drops: a.drop,
                 ports: a.ports.iter().cloned().collect(),
                 idle_secs: now.duration_since(a.last_seen).as_secs() as u32,
+                src_labels: a.from_labels.clone(),
+                dst_labels: a.to_labels.clone(),
             })
             .collect()
     }
@@ -170,10 +201,10 @@ mod tests {
     fn counts_and_skips_replies() {
         let mut a = FlowAggregator::default();
         for _ in 0..10 {
-            a.record(&ev("a/1", "b/1", Verdict::Forwarded, false));
-            a.record(&ev("b/1", "a/1", Verdict::Forwarded, true));
+            a.record(&ev("a/1", "b/1", Verdict::Forwarded, false), &[], &[]);
+            a.record(&ev("b/1", "a/1", Verdict::Forwarded, true), &[], &[]);
         }
-        a.record(&ev("a/1", "b/1", Verdict::Dropped, false));
+        a.record(&ev("a/1", "b/1", Verdict::Dropped, false), &[], &[]);
         a.tick();
         let edges = a.edges();
         assert_eq!(edges.len(), 1);
@@ -200,7 +231,7 @@ mod tests {
         };
         let edges = |evs: &[FlowEvent]| {
             let mut a = FlowAggregator::default();
-            evs.iter().for_each(|e| a.record(e));
+            evs.iter().for_each(|e| a.record(e, &[], &[]));
             let mut v: Vec<_> = a
                 .edges()
                 .into_iter()
@@ -232,12 +263,34 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_labels_ids_do_not_tell() {
+        let labels = |l: &[&str]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        let (web, cp) = (labels(&["k8s:app=web"]), labels(&["reserved:kube-apiserver", "reserved:remote-node"]));
+        let mut a = FlowAggregator::default();
+        a.record(&ev("a/1", "node:cp-1", Verdict::Forwarded, false), &web, &cp);
+        // A dropped reply counts for the same connection, the other way round.
+        let reply = FlowEvent { src_port: 80, dst_port: 40000, ..ev("node:cp-1", "a/1", Verdict::Dropped, true) };
+        a.record(&reply, &cp, &web);
+        let e = &a.edges()[0];
+        assert_eq!((e.total_flows, e.total_drops), (1, 1));
+        assert_eq!((&e.src_labels, &e.dst_labels), (&vec![], &cp), "the pages know a pod's");
+        // The newest of many.
+        for i in 0..100 {
+            let cidr = labels(&[&format!("cidr:10.0.0.{i}/32")]);
+            a.record(&ev("a/1", "reserved:world", Verdict::Forwarded, false), &web, &cidr);
+        }
+        let edges = a.edges();
+        let world = edges.iter().find(|e| e.target == "reserved:world").unwrap();
+        assert_eq!((world.dst_labels.len(), world.dst_labels[15].as_str()), (MAX_LABELS, "cidr:10.0.0.99/32"));
+    }
+
+    #[test]
     fn forgets_workloads_with_their_edges() {
         let mut a = FlowAggregator::default();
         let mut e = ev("a/1", "b/1", Verdict::Forwarded, false);
         e.src_workload = "Deployment/a".into();
         e.dst_workload = "Deployment/b".into();
-        a.record(&e);
+        a.record(&e, &[], &[]);
         a.tick();
         assert_eq!(a.workloads.len(), 2);
         let Some(long_ago) = Instant::now().checked_sub(EDGE_TTL + Duration::from_secs(1)) else {
