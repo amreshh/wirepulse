@@ -154,10 +154,10 @@ kubectl apply -f deploy/wirepulse.yaml
 kubectl -n wirepulse port-forward svc/wirepulse 8080:80
 ```
 
-The manifest uses `ghcr.io/amreshh/wirepulse:latest`, the newest development
-build. Each release is published as `ghcr.io/amreshh/wirepulse:<version>`: pin
-one in `deploy/wirepulse.yaml` to stay on it. Or build your own, and set the
-image there:
+The manifest uses `ghcr.io/amreshh/wirepulse:latest`, the newest release. Each
+is also published as `ghcr.io/amreshh/wirepulse:<version>`: pin one in
+`deploy/wirepulse.yaml` to stay on it. `:dev` is the newest development build. Or
+build your own, and set the image there:
 
 ```sh
 docker build -t <registry>/wirepulse:<tag> .

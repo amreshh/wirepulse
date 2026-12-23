@@ -6,9 +6,9 @@
 # There is no login, so the NetworkPolicy below lets no other pod in. Behind
 # an Ingress, allow its controller there.
 #
-# The image is :latest, the newest development build: pin a release to stay on
-# it. Set HUBBLE_RELAY_ADDR / the kube-system Role below if Cilium lives in
-# another namespace.
+# The image is :latest, the newest release: pin a version to stay on it. Set
+# HUBBLE_RELAY_ADDR / the kube-system Role below if Cilium lives in another
+# namespace.
 ---
 apiVersion: v1
 kind: Namespace
@@ -113,7 +113,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: wirepulse
-          image: ghcr.io/amreshh/wirepulse:latest # pin a release: ghcr.io/amreshh/wirepulse:<version>
+          image: ghcr.io/amreshh/wirepulse:latest # or pin a version: ghcr.io/amreshh/wirepulse:<version>
           imagePullPolicy: Always
           env:
             - name: HUBBLE_RELAY_ADDR
