@@ -29,12 +29,21 @@ fn fact(view: &ConfigView, keys: &[&str]) -> Option<String> {
 #[component]
 pub fn ConfigTab() -> impl IntoView {
     let ctx = use_ctx();
-    load_config(ctx);
+    // Also when it couldn't be read before, or no longer can.
+    let problem = Memo::new(move |_| ctx.status.with(|s| s.config_problem.clone()));
+    Effect::new(move |_| {
+        problem.track();
+        load_config(ctx);
+    });
     let q = RwSignal::new(String::new());
     let category = RwSignal::new(String::new());
 
     view! {
         <div class="tab-body config-body">
+            {move || {
+                let p = problem.get();
+                (!p.is_empty()).then(|| view! { <p class="note warn">{format!("Not up to date. {p}")}</p> })
+            }}
             {move || {
                 let Some(cfg) = ctx.config.get() else {
                     return view! { <p class="empty">"Loading config…"</p> }.into_any();

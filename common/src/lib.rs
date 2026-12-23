@@ -5,6 +5,7 @@
 //! tested once.
 
 pub mod aggregate;
+pub mod delta;
 pub mod filter;
 pub mod flow;
 pub mod layout;

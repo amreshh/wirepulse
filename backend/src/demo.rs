@@ -192,6 +192,7 @@ impl Cluster {
                         ("app".to_string(), app.to_string()),
                         ("io.kubernetes.pod.namespace".to_string(), ns.to_string()),
                         ("io.cilium.k8s.policy.serviceaccount".to_string(), app.to_string()),
+                        ("io.cilium.k8s.policy.cluster".to_string(), "demo".to_string()),
                     ]
                     .into(),
                 );
@@ -387,6 +388,8 @@ fn event(cluster: &Cluster, rng: &mut Rng, pat: &Pattern, dns_query: &str) -> Ve
         src_port: src.port,
         src_identity: src.identity,
         dst_identity: dst.identity,
+        src_label_set: 0,
+        dst_label_set: 0,
         tcp_flags: flags.into(),
         latency_ms: l7.as_ref().map_or(0.0, |d| d.latency_ms as f32),
         trace_point: if pat.dropped {
@@ -473,6 +476,7 @@ pub async fn run(state: Arc<AppState>) {
     state.update_status(|s| {
         s.hubble_connected = true;
         s.k8s_connected = true;
+        s.policies_read = true;
         s.message = "demo mode: synthetic cluster".into();
     });
 

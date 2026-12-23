@@ -1,7 +1,7 @@
 //! CiliumNetworkPolicy, CiliumClusterwideNetworkPolicy and NetworkPolicy:
 //! listing, summarising, and working out which pods each one selects.
 
-use crate::state::{AppState, Inventory, JsonBody};
+use crate::state::{AppState, Inventory, JsonBody, Source};
 use common::selector::LabelSelector;
 use common::{Direction, PolicyInfo, PolicyKind};
 use kube::api::{ApiResource, DynamicObject, GroupVersionKind, ListParams};
@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::MissedTickBehavior;
 use tracing::warn;
 
 const TYPES: [(PolicyKind, &str, &str, &str); 3] = [
@@ -18,20 +19,73 @@ const TYPES: [(PolicyKind, &str, &str, &str); 3] = [
     (PolicyKind::NetworkPolicy, "networking.k8s.io", "v1", "NetworkPolicy"),
 ];
 
+/// The policies are listed every `LIST_ROUNDS` rounds.
+const ROUND: Duration = Duration::from_secs(3);
+const LIST_ROUNDS: u32 = 5;
+/// How long one list may take: without an answer, the policies shown get old.
+const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub async fn refresh_loop(client: Client, state: Arc<AppState>) {
     // Pod selection needs the inventory; give the watchers a moment first.
-    for _ in 0..20 {
-        if state.status.read().unwrap().k8s_connected {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    state.wait_for_inventory().await;
+    let mut tick = tokio::time::interval(ROUND);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut lists = Lists::default();
+    let mut round: u32 = 0;
     loop {
         tick.tick().await;
-        let objects = load_all(&client).await;
-        let inv = state.inventory.read().unwrap();
-        store(&state, objects, &inv);
+        let list = round.is_multiple_of(LIST_ROUNDS);
+        let problem = if list { Some(lists.update(load_all(&client).await)) } else { None };
+        // What the selectors match comes in during the first seconds: the
+        // pods and, with Cilium's config, the cluster's name.
+        if list || round < LIST_ROUNDS {
+            let inv = state.inventory.read().unwrap();
+            store(&state, lists.objects(), &inv);
+        }
+        if let Some(problem) = problem {
+            let read = lists.all_read();
+            state.update_health(|h| {
+                h.policies_read = read;
+                h.set(Source::Policies, problem);
+            });
+        }
+        round = round.wrapping_add(1);
+    }
+}
+
+/// The last list of each type that worked. One that fails later (the API
+/// server is away, RBAC changed) must not look like its policies are gone.
+#[derive(Default)]
+struct Lists([Option<Vec<Value>>; TYPES.len()]);
+
+impl Lists {
+    /// Takes the new lists. `Err` says which failed and why.
+    fn update(&mut self, new: [Result<Vec<Value>, String>; TYPES.len()]) -> Result<(), String> {
+        let mut problems = Vec::new();
+        for ((list, new), (_, _, _, name)) in self.0.iter_mut().zip(new).zip(TYPES) {
+            match new {
+                Ok(objects) => *list = Some(objects),
+                Err(e) => {
+                    let shown = if list.is_some() { "showing the last ones read" } else { "none read yet" };
+                    problems.push(format!("listing {name} ({shown}): {e}"));
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("\n"))
+        }
+    }
+
+    /// Whether every type has been listed at least once.
+    fn all_read(&self) -> bool {
+        self.0.iter().all(Option::is_some)
+    }
+
+    fn objects(&self) -> Vec<(PolicyKind, Value)> {
+        let lists = self.0.iter().zip(TYPES);
+        lists.flat_map(|(l, (kind, ..))| l.iter().flatten().map(move |o| (kind, o.clone()))).collect()
     }
 }
 
@@ -53,29 +107,38 @@ pub fn store(state: &AppState, objects: Vec<(PolicyKind, Value)>, inv: &Inventor
     policies
 }
 
-/// Lists every policy type. A type whose CRD is missing is skipped; a type
-/// that fails (e.g. RBAC) is logged and skipped so the others still show.
-pub async fn load_all(client: &Client) -> Vec<(PolicyKind, Value)> {
-    let mut out = Vec::new();
-    for (kind, group, version, k8s_kind) in TYPES {
-        let ar = ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, k8s_kind));
-        let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
-        match api.list(&ListParams::default()).await {
-            Ok(list) => {
-                for o in list.items {
-                    if let Ok(mut v) = serde_json::to_value(&o) {
-                        // List items come without apiVersion/kind.
-                        v["apiVersion"] = Value::String(ar.api_version.clone());
-                        v["kind"] = Value::String(ar.kind.clone());
-                        out.push((kind, v));
-                    }
-                }
-            }
-            Err(kube::Error::Api(s)) if s.is_not_found() => {}
-            Err(e) => warn!(error = %e, kind = k8s_kind, "listing policies failed"),
+/// Lists every policy type, in the order of `TYPES`. There are none of a type
+/// whose CRD is missing.
+async fn load_all(client: &Client) -> [Result<Vec<Value>, String>; TYPES.len()] {
+    let [a, b, c] = TYPES.map(|(_, group, version, kind)| load(client, group, version, kind));
+    let (a, b, c) = tokio::join!(a, b, c);
+    [a, b, c]
+}
+
+async fn load(client: &Client, group: &str, version: &str, kind: &str) -> Result<Vec<Value>, String> {
+    let ar = ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, kind));
+    let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
+    let list = match tokio::time::timeout(LIST_TIMEOUT, api.list(&ListParams::default())).await {
+        Ok(Ok(list)) => list,
+        Ok(Err(kube::Error::Api(s))) if s.is_not_found() => return Ok(Vec::new()),
+        Ok(Err(e)) => {
+            warn!(error = %e, kind, "listing policies failed");
+            return Err(crate::k8s::reason(&e));
         }
-    }
-    out
+        Err(_) => {
+            warn!(kind, "listing policies timed out");
+            return Err("timed out".into());
+        }
+    };
+    let objects = list.items.iter().filter_map(|o| serde_json::to_value(o).ok());
+    Ok(objects
+        .map(|mut v| {
+            // List items come without apiVersion/kind.
+            v["apiVersion"] = Value::String(ar.api_version.clone());
+            v["kind"] = Value::String(ar.kind.clone());
+            v
+        })
+        .collect())
 }
 
 fn rules<'a>(spec: &'a Value, key: &str) -> &'a [Value] {
@@ -243,6 +306,29 @@ pub fn to_yaml(obj: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_list_keeps_the_last_one() {
+        let ok = |names: &[&str]| -> Result<Vec<Value>, String> {
+            Ok(names.iter().map(|n| serde_json::json!({"metadata": {"name": n}, "spec": {}})).collect())
+        };
+        let names = |l: &Lists| {
+            let objects = l.objects();
+            objects.iter().map(|(_, o)| o["metadata"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let mut l = Lists::default();
+        let problem = l.update([ok(&["a", "b"]), Err("forbidden".into()), ok(&["n"])]).unwrap_err();
+        assert_eq!(problem, "listing CiliumClusterwideNetworkPolicy (none read yet): forbidden");
+        assert_eq!(names(&l), ["a", "b", "n"], "the others still show");
+        assert!(!l.all_read());
+        assert_eq!(l.objects()[2].0, PolicyKind::NetworkPolicy);
+        let problem = l.update([Err("away".into()), ok(&["c"]), ok(&[])]).unwrap_err();
+        assert_eq!(problem, "listing CiliumNetworkPolicy (showing the last ones read): away");
+        assert_eq!(names(&l), ["a", "b", "c"], "deleted ones do go");
+        assert!(l.all_read(), "each of them once");
+        assert_eq!(l.update([ok(&["a"]), ok(&["c"]), ok(&[])]), Ok(()));
+        assert_eq!(names(&l), ["a", "c"]);
+    }
     use serde_json::json;
     use std::collections::BTreeMap;
 

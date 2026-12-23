@@ -2,7 +2,7 @@ name: ci
 
 # What runs when:
 #
-#   push to dev    tests, then build ghcr.io/<repo>:<short-sha> and :latest, to
+#   push to dev    tests, then build ghcr.io/<repo>:<short-sha> and :dev, to
 #                  try out (skipped when the code didn't change, e.g. dev
 #                  reset to main after a merge)
 #   pull request   tests (and their code coverage, compared with the base
@@ -18,14 +18,14 @@ name: ci
 #                  main has exactly the files it checked. The release: the
 #                  image the pull request tested, with the next version (see
 #                  below) set in it (same layers, nothing rebuilt), pushed as
-#                  :1.2.3, :1.2, :1 (built fresh only when there's none), a
-#                  git tag v1.2.3 and a GitHub Release whose notes list what
-#                  changed, by area.
+#                  :1.2.3, :1.2, :1, :latest (built fresh only when there's
+#                  none), a git tag v1.2.3 and a GitHub Release whose notes
+#                  list what changed, by area.
 #                  Alongside, the cache job keeps the Rust caches current for
 #                  pull requests (see Caches below)
-#   tag v1.2.3     every check, then :1.2.3, :1.2, :1 (manual; the tag must be
-#                  on main). No major-only tag while on 0.x: 0.x minors can
-#                  break. A tag like v1.2.3-rc1 gets only that tag.
+#   tag v1.2.3     every check, then :1.2.3, :1.2, :1, :latest (manual; the tag
+#                  must be on main). No major-only tag while on 0.x: 0.x
+#                  minors can break. A tag like v1.2.3-rc1 gets only that tag.
 #
 #   Changes to nothing but the docs (Markdown files and docs/) skip the tests,
 #   build and release once the rest has passed them. A pull request still runs
@@ -496,12 +496,14 @@ jobs:
           labels: ${{ env.EXTRA }}
           annotations: ${{ env.EXTRA }}
           # On main, semver tags come from the computed version; on tag pushes, from the tag.
+          # :latest is the newest release (not a pre-release), :dev the newest dev build.
           tags: |
             type=sha,prefix=,format=short,enable=${{ github.ref == 'refs/heads/dev' }}
             type=semver,pattern={{version}},value=${{ needs.plan.outputs.version }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.plan.outputs.version }}
             type=semver,pattern={{major}},value=${{ needs.plan.outputs.version }},enable=${{ !startsWith(needs.plan.outputs.version, '0.') && !startsWith(github.ref, 'refs/tags/v0.') }}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/dev' }}
+            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
+            type=raw,value=latest,enable=${{ needs.plan.outputs.version != '' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) }}
             type=ref,event=pr
 
       # Which build this is, for /api/info (WIREPULSE_VERSION and

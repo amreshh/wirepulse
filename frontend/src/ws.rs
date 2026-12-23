@@ -5,7 +5,7 @@ use crate::app::Ctx;
 use crate::store::FlowStore;
 use crate::util::{set_timeout, window};
 use common::flow::{ClientMsg, Watch, MAX_CLIENT_MESSAGE};
-use common::ServerMsg;
+use common::{ServerMsg, WS_PROTOCOL};
 use leptos::prelude::*;
 use send_wrapper::SendWrapper;
 use wasm_bindgen::closure::Closure;
@@ -42,7 +42,7 @@ pub fn connect(ctx: Ctx) {
     // Start with as many flows as the tables keep, or, back on the same
     // server run, with just the ones missed while away.
     let (limit, resume) = ctx.store.with_untracked(|s| (s.limit(), s.resume_point()));
-    let mut url = format!("{scheme}://{}/api/ws?flows={limit}", loc.host().unwrap_or_default());
+    let mut url = format!("{scheme}://{}/api/ws?flows={limit}&protocol={WS_PROTOCOL}", loc.host().unwrap_or_default());
     if let Some((instance, after)) = resume {
         url.push_str(&format!("&instance={instance}&after={after}"));
     }
@@ -55,6 +55,7 @@ pub fn connect(ctx: Ctx) {
     let on_open = Closure::<dyn FnMut()>::new(move || {
         ctx.connected.set(true);
         ctx.socket.set(Some(opened.clone()));
+        ctx.store.update_untracked(FlowStore::reconnected);
         // A server too old to say which run it is may have restarted, and
         // then the kept flows' ids name other flows: start over.
         if ctx.store.with_untracked(FlowStore::run_unknown) {
@@ -66,6 +67,9 @@ pub fn connect(ctx: Ctx) {
         let Some(text) = e.data().as_string() else { return };
         match serde_json::from_str::<ServerMsg>(&text) {
             Ok(ServerMsg::Graph(g)) => ctx.graph.set(g),
+            Ok(ServerMsg::GraphDelta(d)) => ctx.graph.update(|g| g.apply(d)),
+            // The flows that have them come next, and bring the tables up to date.
+            Ok(ServerMsg::Labels(l)) => ctx.store.update_untracked(|s| s.update_labels(l)),
             // Each connection starts with the status, which names the server
             // run; a new one numbers its flows from 1 again.
             Ok(ServerMsg::Status(s)) => {

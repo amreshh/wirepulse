@@ -271,6 +271,7 @@ mod tests {
             total_drops: 0,
             ports: vec!["TCP/80".into()],
             idle_secs: 1,
+            ..Default::default()
         }
     }
 

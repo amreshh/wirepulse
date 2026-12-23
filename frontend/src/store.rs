@@ -18,8 +18,8 @@
 
 use common::filter::Filter;
 use common::flow::{flow_matches, EpIndex, Scope, Skipped};
-use common::FlowEvent;
-use std::collections::VecDeque;
+use common::{FlowEvent, LabelUpdate};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// One flow, shared by every pool and table that holds it.
@@ -28,6 +28,24 @@ pub type Flow = Arc<FlowEvent>;
 /// The "Keep" setting's choices: flows per pool.
 pub const KEEP_CHOICES: [usize; 5] = [1_000, 5_000, 10_000, 25_000, 50_000];
 pub const DEFAULT_KEEP: usize = 5_000;
+
+/// The label sets the server sent (see `LabelUpdate`).
+#[derive(Default)]
+struct Labels {
+    sets: HashMap<u64, Vec<String>>,
+    /// Sets the server has forgotten, but flows here may still have.
+    gone: HashSet<u64>,
+}
+
+impl Labels {
+    fn get(&self, set: u64) -> &[String] {
+        self.sets.get(&set).map_or(&[], Vec::as_slice)
+    }
+
+    fn matches(&self, filter: &Filter, ix: &EpIndex, f: &FlowEvent) -> bool {
+        flow_matches(filter, ix, f, self.get(f.src_label_set), self.get(f.dst_label_set))
+    }
+}
 
 #[derive(Default)]
 pub struct FlowStore {
@@ -54,6 +72,7 @@ pub struct FlowStore {
     /// What the server didn't send, since the filter or the selection last
     /// changed or the tables were cleared.
     skipped: Skipped,
+    labels: Labels,
 }
 
 impl FlowStore {
@@ -84,6 +103,29 @@ impl FlowStore {
         }
     }
 
+    /// The connections (source, destination) that have a flow here that passes
+    /// `filter`, from `since_ms` on. None while the store still has another
+    /// filter.
+    pub fn connections(&self, filter: &Filter, since_ms: i64) -> HashSet<(String, String)> {
+        if filter.is_empty() || *filter != self.filter {
+            return HashSet::new();
+        }
+        let mut ends: HashSet<(&str, &str)> = HashSet::new();
+        for f in self.matching.iter().filter(|f| f.time_ms >= since_ms) {
+            // A reply belongs to the connection the other way round, whose own
+            // flows are here as well.
+            if f.is_reply != Some(true) {
+                ends.insert((&f.source, &f.destination));
+            }
+            // Hubble doesn't tell for a drop, and the server worked it out.
+            // At most one is on the map, unless both ends connect to the other.
+            if f.is_reply.is_none() {
+                ends.insert((&f.destination, &f.source));
+            }
+        }
+        ends.into_iter().map(|(s, d)| (s.to_string(), d.to_string())).collect()
+    }
+
     pub fn limit(&self) -> usize {
         self.limit
     }
@@ -98,6 +140,40 @@ impl FlowStore {
         (self.instance != 0 && self.newest > 0 && !self.stale).then_some((self.instance, self.newest))
     }
 
+    /// The labels the source and the destination of `f` had; empty when the
+    /// server didn't tell.
+    pub fn labels(&self, f: &FlowEvent) -> (&[String], &[String]) {
+        (self.labels.get(f.src_label_set), self.labels.get(f.dst_label_set))
+    }
+
+    /// Takes label sets, which come before the flows that have them: also
+    /// while the tables are paused, as the server sends each only once.
+    pub fn update_labels(&mut self, update: LabelUpdate) {
+        let Labels { sets, gone } = &mut self.labels;
+        for (id, labels) in update.sets {
+            gone.remove(&id);
+            sets.insert(id, labels);
+        }
+        if update.gone.is_empty() {
+            return;
+        }
+        gone.extend(update.gone);
+        let pools = [&self.all, &self.matching, &self.scoped];
+        let used: HashSet<u64> = pools.into_iter().flatten().flat_map(|f| [f.src_label_set, f.dst_label_set]).collect();
+        gone.retain(|id| {
+            let keep = used.contains(id);
+            if !keep {
+                sets.remove(id);
+            }
+            keep
+        });
+    }
+
+    /// On a new connection the server sends every set again that it uses.
+    pub fn reconnected(&mut self) {
+        self.labels.gone = self.labels.sets.keys().copied().collect();
+    }
+
     /// Takes flows from the server, oldest first, skipping repeats.
     pub fn push(&mut self, batch: Vec<FlowEvent>, ix: &EpIndex) {
         if self.stale {
@@ -109,7 +185,7 @@ impl FlowStore {
             }
             self.newest = f.id;
             let f = Arc::new(f);
-            let filtered = self.filter.is_empty() || flow_matches(&self.filter, ix, &f);
+            let filtered = self.filter.is_empty() || self.labels.matches(&self.filter, ix, &f);
             if filtered && !self.filter.is_empty() {
                 push_front(&mut self.matching, f.clone(), self.limit);
             }
@@ -120,9 +196,9 @@ impl FlowStore {
         }
     }
 
-    /// Flows older than the newest one here, oldest first: from `/api/flows`
-    /// after the limit went up, or what the server found for a new filter or
-    /// selection. They fill the pools they belong to.
+    /// Flows older than the newest one here, oldest first: what the server
+    /// found for a new filter or selection, or after the limit went up. They
+    /// fill the pools they belong to.
     pub fn backfill(&mut self, flows: Vec<FlowEvent>, ix: &EpIndex) {
         if self.stale {
             return;
@@ -132,8 +208,8 @@ impl FlowStore {
         let known = self.cleared + 1..=self.newest;
         let older: VecDeque<Flow> = flows.into_iter().rev().filter(|f| known.contains(&f.id)).map(Arc::new).collect();
         self.all = pick(&self.all, &older, self.limit, |_, _, _| true);
-        let filter = &self.filter;
-        let passes = |f: &Flow| filter.is_empty() || flow_matches(filter, ix, f);
+        let (filter, labels) = (&self.filter, &self.labels);
+        let passes = |f: &Flow| filter.is_empty() || labels.matches(filter, ix, f);
         if !filter.is_empty() {
             self.matching = pick(&self.matching, &older, self.limit, |f, kept, _| kept || passes(f));
         }
@@ -151,10 +227,10 @@ impl FlowStore {
             self.skipped = Skipped::default();
         }
         self.filter = filter;
-        let f = &self.filter;
+        let (f, labels) = (&self.filter, &self.labels);
         if !f.is_empty() {
             self.matching =
-                pick(&self.matching, &self.all, self.limit, |e, kept, _| (same && kept) || flow_matches(f, ix, e));
+                pick(&self.matching, &self.all, self.limit, |e, kept, _| (same && kept) || labels.matches(f, ix, e));
         }
         self.repick_scope(!same, ix);
     }
@@ -175,13 +251,13 @@ impl FlowStore {
     /// `recheck`: whether the flows it holds have to match again.
     fn repick_scope(&mut self, recheck: bool, ix: &EpIndex) {
         let Some(scope) = &self.scope else { return };
-        let filter = &self.filter;
+        let (filter, labels) = (&self.filter, &self.labels);
         let base = if filter.is_empty() { &self.all } else { &self.matching };
         self.scoped = pick(&self.scoped, base, self.limit, |f, kept, filtered| {
             if kept && !recheck {
                 return true;
             }
-            scope.contains(f) && (filtered || filter.is_empty() || flow_matches(filter, ix, f))
+            scope.contains(f) && (filtered || filter.is_empty() || labels.matches(filter, ix, f))
         });
     }
 
@@ -392,6 +468,57 @@ mod tests {
     }
 
     #[test]
+    fn flows_match_by_the_labels_they_came_with() {
+        let ix = EpIndex::default();
+        let web = |id: u64, set: u64| FlowEvent { src_label_set: set, ..flow(id, "shop/crashed-1", "node:cp-1") };
+        let labels = |id: u64, l: &str| (id, vec![l.to_string()]);
+        let mut s = FlowStore::new(3);
+        s.set_filter(Filter::parse("label=app=web"), &ix);
+        s.update_labels(LabelUpdate { sets: vec![labels(7, "k8s:app=web"), labels(8, "k8s:app=db")], gone: vec![] });
+        s.push(vec![web(1, 7), web(2, 8), web(3, 0)], &ix);
+        assert_eq!(ids(s.filtered()), [1]);
+        assert_eq!(s.labels(&s.filtered()[0]).0, ["k8s:app=web"]);
+        // A new filter, long after the pod is gone.
+        s.set_filter(Filter::parse("!label=app=web"), &ix);
+        assert_eq!(ids(s.filtered()), [3, 2]);
+        // The server forgets a set: the page does when its last flow goes.
+        s.update_labels(LabelUpdate { sets: vec![], gone: vec![7, 8] });
+        assert_eq!(s.labels.sets.len(), 2);
+        s.push((4..=6).map(|id| web(id, 9)).collect(), &ix);
+        s.set_filter(Filter::parse("ns=none"), &ix);
+        s.update_labels(LabelUpdate { sets: vec![labels(9, "k8s:app=new")], gone: vec![5] });
+        assert_eq!(s.labels.sets.keys().collect::<Vec<_>>(), [&9]);
+        // After a reconnect the server sends what it still uses.
+        s.reconnected();
+        s.update_labels(LabelUpdate { sets: vec![labels(9, "k8s:app=new")], gone: vec![] });
+        assert!(s.labels.gone.is_empty());
+    }
+
+    #[test]
+    fn connections_of_the_matching_flows() {
+        let ix = EpIndex::default();
+        let mut s = FlowStore::new(10);
+        let to = Filter::parse("pod=busybox");
+        s.set_filter(to.clone(), &ix);
+        let asked = |f: FlowEvent| FlowEvent { is_reply: Some(false), time_ms: f.id as i64, ..f };
+        s.push(traffic(1, 100).into_iter().map(asked).collect(), &ix);
+        let reply = FlowEvent { is_reply: Some(true), ..flow(101, "kube-system/coredns-1", "test/busybox") };
+        s.push(vec![reply], &ix);
+        let busybox = [("test/busybox".to_string(), "kube-system/coredns-1".to_string())];
+        assert_eq!(s.connections(&to, 0), busybox.clone().into());
+        assert_eq!(s.connections(&to, 100), busybox.clone().into());
+        assert!(s.connections(&to, 101).is_empty(), "too old");
+        // Which way a dropped flow went isn't known.
+        s.push(vec![flow(102, "kube-system/coredns-1", "test/busybox")], &ix);
+        let [(a, b)] = busybox.clone();
+        assert_eq!(s.connections(&to, 0), [(a.clone(), b.clone()), (b, a)].into());
+        // The map has a new filter before the store does.
+        assert!(s.connections(&Filter::parse("pod=web"), 0).is_empty());
+        s.set_filter(Filter::default(), &ix);
+        assert!(s.connections(&Filter::default(), 0).is_empty());
+    }
+
+    #[test]
     fn selection_keeps_its_own_flows() {
         let ix = EpIndex::default();
         let mut s = FlowStore::new(10);
@@ -434,7 +561,7 @@ mod tests {
         s.push(traffic(91, 10), &ix);
         assert_eq!(ids(s.filtered()), [100]);
         s.set_limit(50);
-        // What /api/flows returns: older flows, repeats, and one the stream
+        // What the server looks up: older flows, repeats, and one the stream
         // hasn't delivered yet.
         s.backfill(traffic(51, 51), &ix);
         assert_eq!(ids(s.all())[0], 100, "newer flows come from the stream");

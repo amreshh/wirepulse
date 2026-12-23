@@ -106,6 +106,10 @@ pub struct Filter {
     pub errors: Vec<ParseError>,
 }
 
+/// The verdicts a connection on the map knows about, as typed in a filter.
+const FORWARDED: &str = "forwarded";
+const DROPPED: [&str; 3] = ["dropped", "drop", "denied"];
+
 /// Kinds accepted before `=`, for suggestions.
 pub const KINDS: &[&str] = &[
     "label=", "from:label=", "to:label=", "pod=", "from:pod=", "to:pod=", "ns=", "from:ns=", "to:ns=", "workload=",
@@ -131,6 +135,32 @@ impl Filter {
     /// Whether any term is about the flow rather than an endpoint.
     pub fn has_flow_terms(&self) -> bool {
         self.terms.iter().any(|t| !t.kind.is_endpoint())
+    }
+
+    /// The terms a connection on the map answers by itself, without its flows:
+    /// it knows its ends, and whether flows were forwarded or dropped. But it
+    /// keeps only some of their labels and ports, and not which address, DNS
+    /// name, node or policy each flow had. `None` when that's all of them.
+    pub fn without_flow_details(&self) -> Option<Filter> {
+        let by_flow = self.verdict_by_flow();
+        let known = |t: &&Term| match t.kind {
+            Kind::Pod(_) | Kind::Namespace(_) | Kind::Workload(_) => true,
+            Kind::Verdict(_) => !by_flow,
+            _ => false,
+        };
+        let terms: Vec<Term> = self.terms.iter().filter(known).cloned().collect();
+        (terms.len() < self.terms.len()).then_some(Filter { terms, errors: Vec::new() })
+    }
+
+    /// Whether only flows can tell if the verdict fits. A connection has
+    /// forwarded and dropped flows, not audited or redirected ones, and not
+    /// whether it has others than those excluded. As `verdict=dropped
+    /// verdict=audit` takes either, one such term decides for all of them.
+    pub fn verdict_by_flow(&self) -> bool {
+        self.terms.iter().any(|t| match &t.kind {
+            Kind::Verdict(v) => t.negate || !(v == FORWARDED || DROPPED.contains(&v.as_str())),
+            _ => false,
+        })
     }
 
     /// Evaluates every term with `eval`, OR-ing positive terms within a
@@ -314,20 +344,22 @@ pub fn split_label(label: &str) -> (Option<&str>, &str, Option<&str>) {
 }
 
 fn label_matches(want_key: &str, want_value: Option<&str>, labels: &[String]) -> bool {
+    labels.iter().any(|l| label_is(want_key, want_value, l))
+}
+
+fn label_is(want_key: &str, want_value: Option<&str>, label: &str) -> bool {
     let (want_src, want_key, _) = split_label(want_key);
-    labels.iter().any(|l| {
-        let (src, key, value) = split_label(l);
-        let src_ok = match want_src {
-            None | Some("any") => true,
-            Some(w) => src == Some(w),
-        };
-        src_ok
-            && key == want_key
-            && match want_value {
-                None => true,
-                Some(w) => value.is_some_and(|v| glob(w, v)),
-            }
-    })
+    let (src, key, value) = split_label(label);
+    let src_ok = match want_src {
+        None | Some("any") => true,
+        Some(w) => src == Some(w),
+    };
+    src_ok
+        && key == want_key
+        && match want_value {
+            None => true,
+            Some(w) => value.is_some_and(|v| glob(w, v)),
+        }
 }
 
 /// What a filter needs to know about one endpoint.
@@ -375,7 +407,12 @@ pub struct FlowRef<'a> {
 
 fn endpoint_matches(kind: &Kind, e: &EndpointRef) -> bool {
     match kind {
-        Kind::Label { key, value } => label_matches(key, value.as_deref(), e.labels),
+        Kind::Label { key, value } => {
+            // `reserved:world` is a label as well, also when Hubble was more
+            // specific (`reserved:world-ipv4`, `cidr:...`).
+            label_matches(key, value.as_deref(), e.labels)
+                || (e.id.starts_with("reserved:") && label_is(key, value.as_deref(), e.id))
+        }
         Kind::Pod(p) => {
             if p.starts_with(crate::model::NODE_PREFIX) {
                 glob(p, e.id)
@@ -414,8 +451,8 @@ fn term_matches_flow(t: &Term, f: &FlowRef) -> bool {
         Kind::Port(p) => f.ports.iter().any(|(_, port)| port == p),
         Kind::Protocol(p) => f.ports.iter().any(|(proto, _)| proto.eq_ignore_ascii_case(p)),
         Kind::Verdict(v) => match v.as_str() {
-            "forwarded" => f.forwarded,
-            "dropped" | "drop" | "denied" => f.dropped,
+            FORWARDED => f.forwarded,
+            v if DROPPED.contains(&v) => f.dropped,
             other => f.verdict.eq_ignore_ascii_case(other),
         },
         Kind::Node(n) => glob(n, f.node) || f.node.contains(n.as_str()),
@@ -594,5 +631,20 @@ mod tests {
         assert!(!glob("a*c", "abd"));
         assert!(glob("Web", "web"));
         assert!(!glob("web", "web-1"));
+    }
+
+    #[test]
+    fn what_a_connection_answers_by_itself() {
+        let rest = |f: &str| {
+            let rest = Filter::parse(f).without_flow_details();
+            rest.map(|r| r.terms.iter().map(|t| t.raw.clone()).collect::<Vec<_>>().join(" "))
+        };
+        assert_eq!(rest("ns=shop to:pod=db verdict=dropped verdict=forwarded"), None);
+        assert_eq!(rest("ns=shop port=5432 protocol=tcp label=app dns=*.io").as_deref(), Some("ns=shop"));
+        assert_eq!(rest("verdict=dropped policy=lockdown").as_deref(), Some("verdict=dropped"));
+        assert_eq!(rest("ns=shop verdict=audit").as_deref(), Some("ns=shop"));
+        // Either of them: "dropped" doesn't have to fit.
+        assert_eq!(rest("ns=shop verdict=dropped verdict=audit").as_deref(), Some("ns=shop"));
+        assert_eq!(rest("!verdict=forwarded").as_deref(), Some(""));
     }
 }

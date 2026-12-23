@@ -43,13 +43,22 @@ fn highlight_ids(ctx: Ctx) -> BTreeSet<String> {
     ctx.graph.with(|g| g.nodes.iter().filter(|n| pods.contains(&n.id)).map(|n| group_id(n, level)).collect())
 }
 
+/// How long the map still finds a connection by a drop, or by another verdict
+/// only its flows have: what was fixed since shouldn't show for minutes.
+const VERDICT_SECS: u32 = 60;
+
 /// The part of the graph the filter lets through: connections whose flow
 /// matches, their endpoints, and (for filters about endpoints only) every
 /// matching pod, so idle pods still show.
-fn filter_graph(g: &Graph, filter: &Filter, ix: &EpIndex) -> Graph {
+///
+/// A connection sums up many flows, and doesn't know all about them (see
+/// `Filter::without_flow_details`). So one that a flow in `matching` belongs
+/// to shows as well, when the rest of the filter fits.
+fn filter_graph(g: &Graph, filter: &Filter, ix: &EpIndex, matching: &HashSet<(String, String)>) -> Graph {
     if filter.is_empty() {
         return g.clone();
     }
+    let rest = filter.without_flow_details();
     let by_id: HashMap<&str, &Node> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut labels: HashMap<&str, Cow<[String]>> = HashMap::new();
     for id in
@@ -82,7 +91,7 @@ fn filter_graph(g: &Graph, filter: &Filter, ix: &EpIndex) -> Graph {
                 workload: &sw,
                 ip: &sip,
                 identity: sid,
-                labels: &labels[e.source.as_str()],
+                labels: if e.src_labels.is_empty() { &labels[e.source.as_str()] } else { &e.src_labels },
                 dns: "",
             },
             dst: EndpointRef {
@@ -90,18 +99,22 @@ fn filter_graph(g: &Graph, filter: &Filter, ix: &EpIndex) -> Graph {
                 workload: &dw,
                 ip: &dip,
                 identity: did,
-                labels: &labels[e.target.as_str()],
+                labels: if e.dst_labels.is_empty() { &labels[e.target.as_str()] } else { &e.dst_labels },
                 dns: "",
             },
             ports: ports.iter().map(|(p, n)| (p.as_str(), *n)).collect(),
             forwarded: e.flows_per_sec > 0.0 || e.total_flows > 0,
-            dropped: e.drops_per_sec > 0.0 || (e.total_drops > 0 && e.idle_secs < 60),
+            dropped: e.drops_per_sec > 0.0 || (e.total_drops > 0 && e.idle_secs < VERDICT_SECS),
             verdict: "",
             node: "",
             policies: &[],
             l7: "",
         };
-        if filter.matches_flow(&r) {
+        let by_flow = || {
+            rest.as_ref()
+                .is_some_and(|rest| matching.contains(&(e.source.clone(), e.target.clone())) && rest.matches_flow(&r))
+        };
+        if filter.matches_flow(&r) || by_flow() {
             keep.insert(e.source.clone());
             keep.insert(e.target.clone());
             edges.push(e.clone());
@@ -143,12 +156,28 @@ pub fn MapTab() -> impl IntoView {
     let look = Memo::new(move |_| {
         ctx.view.with(|v| (v.layout, v.edges, v.labels, v.icons, v.animate, v.three_d, v.tower, v.auto_rotate))
     });
+    // The connections of the flows that pass the filter, if it needs them.
+    let matching = Memo::new(move |_| {
+        let needed = filter_map.get() && ctx.parsed.with(|f| f.without_flow_details().is_some());
+        if !needed {
+            return HashSet::new();
+        }
+        ctx.parsed.with(|f| {
+            // As recent as the drops a connection shows for.
+            let since = if f.verdict_by_flow() {
+                ctx.graph.with(|g| g.generated_at_ms as i64) - i64::from(VERDICT_SECS) * 1000
+            } else {
+                0
+            };
+            ctx.store.with(|s| s.connections(f, since))
+        })
+    });
     let agg = Memo::new(move |_| {
         let level = ctx.level.get();
         if filter_map.get() {
             let filter = ctx.parsed.get();
             if !filter.is_empty() {
-                let g = ctx.index.with(|ix| ctx.graph.with(|g| filter_graph(g, &filter, ix)));
+                let g = matching.with(|m| ctx.index.with(|ix| ctx.graph.with(|g| filter_graph(g, &filter, ix, m))));
                 return aggregate(&g, level);
             }
         }
@@ -1026,6 +1055,7 @@ mod tests {
             total_drops,
             ports: vec![port.into()],
             idle_secs,
+            ..Default::default()
         }
     }
 
@@ -1052,7 +1082,7 @@ mod tests {
             labels: [("pay/idle-1".to_string(), vec!["k8s:app=idle".to_string()])].into(),
             identity: [("shop/db-0".to_string(), 42)].into(),
         };
-        let g = filter_graph(&graph(), &Filter::parse(filter), &ix);
+        let g = filter_graph(&graph(), &Filter::parse(filter), &ix, &HashSet::new());
         (g.nodes.into_iter().map(|n| n.id).collect(), g.edges.len())
     }
 
@@ -1075,10 +1105,54 @@ mod tests {
     }
 
     #[test]
+    fn nodes_and_addresses_match_by_their_flows_labels() {
+        let mut g = graph();
+        g.edges[1].target = "node:cp-1".into();
+        g.edges[1].dst_labels = vec!["reserved:kube-apiserver".into(), "reserved:remote-node".into()];
+        let edges = |f: &str| filter_graph(&g, &Filter::parse(f), &EpIndex::default(), &HashSet::new()).edges.len();
+        assert_eq!(edges("to:label=reserved:kube-apiserver"), 1);
+        assert_eq!(edges("from:label=reserved:kube-apiserver"), 0);
+    }
+
+    #[test]
     fn old_drops_no_longer_match() {
         let mut g = graph();
         g.edges[1].idle_secs = 60;
-        assert!(filter_graph(&g, &Filter::parse("verdict=dropped"), &EpIndex::default()).edges.is_empty());
+        let edges = |f: &str, matching: &HashSet<(String, String)>| {
+            filter_graph(&g, &Filter::parse(f), &EpIndex::default(), matching).edges.len()
+        };
+        assert_eq!(edges("verdict=dropped", &HashSet::new()), 0);
+        // Not either when the page still has the dropped flow.
+        let kept = [("shop/web-1".to_string(), "pay/api-1".to_string())].into();
+        assert_eq!(edges("verdict=dropped", &kept), 0);
+        assert_eq!(edges("verdict=dropped label=app=api", &kept), 0);
+    }
+
+    #[test]
+    fn a_matching_flow_shows_its_connection() {
+        let mut g = graph();
+        g.edges[1].target = "reserved:world".into();
+        g.edges[1].dst_labels = vec!["cidr:10.0.0.1/32".into()];
+        g.edges[1].total_drops = 0;
+        let world: HashSet<_> = [("shop/web-1".to_string(), "reserved:world".to_string())].into();
+        let edges = |f: &str, matching: &HashSet<(String, String)>| {
+            filter_graph(&g, &Filter::parse(f), &EpIndex::default(), matching).edges.len()
+        };
+        // Labels the connection has no room for, and what it never knows.
+        for f in ["label=cidr:10.0.0.99/32", "dns=*.stripe.com", "ip=10.9.0.0/16", "policy=lockdown", "stripe"] {
+            assert_eq!((edges(f, &HashSet::new()), edges(f, &world)), (0, 1), "{f}");
+        }
+        // The rest of the filter still has to fit.
+        assert_eq!(edges("label=cidr:10.0.0.99/32 ns=shop", &world), 1);
+        assert_eq!(edges("label=cidr:10.0.0.99/32 ns=pay", &world), 0);
+        // It has room for a few ports, and only knows forwarded and dropped.
+        for f in ["port=443", "protocol=udp", "verdict=audit", "verdict=error", "verdict=dropped verdict=audit"] {
+            assert_eq!((edges(f, &HashSet::new()), edges(f, &world)), (0, 1), "{f}");
+        }
+        // Excluded: hidden, unless it has other flows. (The other connection
+        // always shows.)
+        assert_eq!(edges("!label=cidr:10.0.0.1/32", &HashSet::new()), 1);
+        assert_eq!(edges("!label=cidr:10.0.0.1/32", &world), 2);
     }
 
     #[test]

@@ -4,13 +4,14 @@
 use crate::endpoints::{EndpointIndex, EndpointObject};
 use crate::feed::MAX_FLOWS_PER_FLUSH;
 use crate::flows::FlowAggregator;
+use crate::labels::{LabelSet, LabelSets, LabelledFlow};
 use crate::memory::flow_size;
 use crate::nodes::{self, NodeIndex};
 use axum::body::Bytes;
 use common::flow::{EpIndex, Skipped};
 use common::{
-    entity_group, is_unresolved, node_of, ConfigView, EndpointsView, FlowDetail, FlowEvent, Graph, Info, Node,
-    NodeKind, PolicyInfo, ServerMsg, Status,
+    entity_group, is_unresolved, node_of, ConfigView, EndpointsView, FlowDetail, FlowEvent, Graph, Info, LabelUpdate,
+    Node, NodeKind, PolicyInfo, ServerMsg, Status,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -29,10 +30,14 @@ pub const DEFAULT_FLOW_HISTORY: u32 = 5000;
 pub const MAX_PENDING: usize = 5000;
 /// Messages a slow page can be behind before it misses some.
 const PUSH_QUEUE: usize = 16;
-/// Flows looked at in one go when searching the history (see `older_flows`).
-const SEARCH_CHUNK: usize = 2000;
+/// Flows looked at, or copied, in one go from the history. A long one takes
+/// a while to go through and a lot of memory to copy, so neither the lock nor
+/// a copy is ever for more than this.
+pub const CHUNK: usize = 2000;
 /// Older flows (e.g. Hubble's history on connect) go to the table only.
 const MAX_FLOW_AGE_FOR_RATES_MS: i64 = 10_000;
+/// The `cluster-name` of a Cilium that isn't given one.
+const DEFAULT_CLUSTER: &str = "default";
 /// Idle edges to deleted pods are hidden after this long.
 const STALE_POD_SECS: u32 = 30;
 
@@ -70,7 +75,13 @@ pub enum Source {
     Kubernetes,
     Pods,
     Namespaces,
+    Policies,
+    Endpoints,
+    Config,
+    NodeConfigs,
     Hubble,
+    /// Nodes hubble-relay can't reach.
+    HubbleNodes,
 }
 
 /// The state of those connections; `Status` is made from it.
@@ -78,7 +89,13 @@ pub enum Source {
 pub struct Health {
     /// Pods and namespaces have been listed once.
     pub k8s_ready: bool,
+    /// Every kind of policy has been listed once.
+    pub policies_read: bool,
     pub hubble_connected: bool,
+    /// Nodes hubble-relay can't reach.
+    unavailable_nodes: u32,
+    /// It doesn't answer which.
+    nodes_unknown: bool,
     problems: BTreeMap<Source, String>,
 }
 
@@ -91,30 +108,116 @@ impl Health {
         self.problems.remove(&source);
     }
 
+    /// `Err` says what went wrong.
+    pub fn set(&mut self, source: Source, state: Result<(), String>) {
+        match state {
+            Ok(()) => self.fixed(source),
+            Err(message) => self.problem(source, message),
+        }
+    }
+
+    /// `n` nodes are out of hubble-relay's reach, among them `names` (it
+    /// doesn't list them all).
+    pub fn unavailable_nodes(&mut self, n: u32, names: &[String]) {
+        self.unavailable_nodes = n;
+        self.nodes_unknown = false;
+        if n == 0 {
+            return self.fixed(Source::HubbleNodes);
+        }
+        let more = if names.len() < n as usize { ", ..." } else { "" };
+        let nodes = if n == 1 { "1 node".to_string() } else { format!("{n} nodes") };
+        self.problem(
+            Source::HubbleNodes,
+            format!("hubble-relay can't reach {nodes}, whose flows are missing: {}{more}", names.join(", ")),
+        );
+    }
+
+    /// hubble-relay doesn't answer which nodes it can reach. What it said
+    /// before may be wrong by now.
+    pub fn nodes_unknown(&mut self, why: &str) {
+        self.unavailable_nodes = 0;
+        self.nodes_unknown = true;
+        self.problem(
+            Source::HubbleNodes,
+            format!("hubble-relay doesn't say which nodes it can reach, so flows may be missing: {why}"),
+        );
+    }
+
+    /// The problems of `sources`, one per line.
+    fn describe(&self, sources: &[Source]) -> String {
+        sources.iter().filter_map(|s| self.problems.get(s)).map(String::as_str).collect::<Vec<_>>().join("\n")
+    }
+
     fn k8s_connected(&self) -> bool {
-        self.k8s_ready && !self.problems.keys().any(|s| *s != Source::Hubble)
+        self.k8s_ready && self.problems.keys().all(|s| matches!(s, Source::Hubble | Source::HubbleNodes))
+    }
+}
+
+/// A flow in the history. The labels aren't in `detail`, but shared.
+struct Kept {
+    detail: FlowDetail,
+    src: Arc<LabelSet>,
+    dst: Arc<LabelSet>,
+    bytes: usize,
+}
+
+impl Kept {
+    fn flow(&self) -> LabelledFlow {
+        LabelledFlow { event: self.detail.event.clone(), src: self.src.clone(), dst: self.dst.clone() }
     }
 }
 
 /// The newest flows in full, oldest first, and the memory they take.
+#[derive(Default)]
 struct History {
-    flows: VecDeque<FlowDetail>,
+    flows: VecDeque<Kept>,
     bytes: usize,
+    labels: LabelSets,
+    /// The UUIDs of `flows`, as hashes. hubble-relay repeats flows: when it's
+    /// asked to resume a little early, and from a node it lost for a while.
+    seen: HashSet<u64>,
+}
+
+fn uuid_hash(uuid: &str) -> Option<u64> {
+    let mut h = DefaultHasher::new();
+    uuid.hash(&mut h);
+    (!uuid.is_empty()).then(|| h.finish())
 }
 
 impl History {
-    fn push(&mut self, d: FlowDetail, max_flows: usize, max_bytes: usize) {
-        self.bytes += flow_size(&d);
-        self.flows.push_back(d);
+    /// Whether the flow is new, and not a repeat.
+    fn is_new(&mut self, d: &FlowDetail) -> bool {
+        uuid_hash(&d.uuid).is_none_or(|h| self.seen.insert(h))
+    }
+
+    fn push(&mut self, mut detail: FlowDetail, max_flows: usize, max_bytes: usize) -> LabelledFlow {
+        let bytes = flow_size(&detail);
+        let src = self.labels.share(std::mem::take(&mut detail.source.labels));
+        let dst = self.labels.share(std::mem::take(&mut detail.destination.labels));
+        detail.event.src_label_set = src.id;
+        detail.event.dst_label_set = dst.id;
+        let kept = Kept { detail, src, dst, bytes };
+        let flow = kept.flow();
+        self.bytes += bytes;
+        self.flows.push_back(kept);
         while self.flows.len() > max_flows || (self.bytes > max_bytes && self.flows.len() > 1) {
             let Some(old) = self.flows.pop_front() else { break };
-            self.bytes -= flow_size(&old);
+            self.bytes -= old.bytes;
+            if let Some(h) = uuid_hash(&old.detail.uuid) {
+                self.seen.remove(&h);
+            }
         }
+        flow
+    }
+
+    /// Id of the newest flow; 0 when there is none.
+    fn newest(&self) -> u64 {
+        self.flows.back().map_or(0, |f| f.detail.event.id)
     }
 
     /// Ids are sequential, so an id is an index.
     fn index(&self, id: u64) -> Option<usize> {
-        let i = usize::try_from(id.checked_sub(self.flows.front()?.event.id)?).ok()?;
+        let i = usize::try_from(id.checked_sub(self.flows.front()?.detail.event.id)?).ok()?;
         (i < self.flows.len()).then_some(i)
     }
 }
@@ -122,7 +225,7 @@ impl History {
 /// Flows waiting for the next flush, and what didn't make it here.
 #[derive(Default)]
 struct Pending {
-    flows: VecDeque<FlowEvent>,
+    flows: VecDeque<LabelledFlow>,
     overflow: u64,
     lost: u64,
 }
@@ -131,7 +234,7 @@ struct Pending {
 #[derive(Debug)]
 pub struct FlowBatch {
     /// Oldest first.
-    pub flows: Vec<FlowEvent>,
+    pub flows: Vec<LabelledFlow>,
     /// Older ones that were dropped for lack of room.
     pub overflow: u64,
     /// Events Hubble lost.
@@ -144,7 +247,24 @@ pub struct FlowBatch {
 #[derive(Clone, Debug)]
 pub enum Push {
     Message(Arc<str>),
+    /// What turned the graph before `seq` into the one with it.
+    Graph {
+        seq: u64,
+        delta: Arc<str>,
+    },
     Flows(Arc<FlowBatch>),
+}
+
+/// The graph the pages have.
+#[derive(Default)]
+struct Published {
+    graph: Graph,
+    /// Counts the graphs, so that a page only gets the delta to the next one.
+    seq: u64,
+    /// `graph` as a message, once a page needed it whole.
+    whole: Option<Arc<str>>,
+    /// Nobody was looking for a while: `graph` is an old one.
+    stale: bool,
 }
 
 pub struct AppState {
@@ -168,6 +288,9 @@ pub struct AppState {
     /// The objects behind `policies`, by `PolicyInfo::key`, for the YAML view.
     pub policy_objects: RwLock<HashMap<String, serde_json::Value>>,
     pub config: RwLock<ConfigView>,
+    /// The cluster's name in the endpoints' labels, for when Cilium's config
+    /// can't be read.
+    pub endpoints_cluster: RwLock<Option<String>>,
     /// `EndpointsView`.
     pub endpoints: RwLock<JsonBody>,
     /// The labels in `endpoints`, for the pages' filters.
@@ -180,7 +303,7 @@ pub struct AppState {
     /// The cluster's nodes by address, to name the node behind Cilium's
     /// `host`, `remote-node` and `kube-apiserver` entities.
     pub node_index: RwLock<NodeIndex>,
-    latest_graph: RwLock<Arc<str>>,
+    published: Mutex<Published>,
     pub tx: broadcast::Sender<Push>,
 }
 
@@ -209,6 +332,10 @@ fn encode(msg: &ServerMsg) -> Arc<str> {
 #[serde(tag = "type", content = "data")]
 enum FlowsMsg<'a> {
     Flows(&'a [&'a FlowEvent]),
+}
+
+pub fn encode_labels(update: LabelUpdate) -> Arc<str> {
+    encode(&ServerMsg::Labels(update))
 }
 
 pub fn encode_flows(flows: &[&FlowEvent]) -> Arc<str> {
@@ -251,7 +378,7 @@ impl AppState {
             // It fills up over time; don't reserve a big history up front.
             details: Mutex::new(History {
                 flows: VecDeque::with_capacity((history as usize).min(DEFAULT_SNAPSHOT)),
-                bytes: 0,
+                ..Default::default()
             }),
             history: history as usize,
             history_bytes: budget.unwrap_or(usize::MAX),
@@ -261,37 +388,41 @@ impl AppState {
             policies: RwLock::new(JsonBody::new(&Vec::<PolicyInfo>::new())),
             policy_objects: RwLock::default(),
             config: RwLock::default(),
+            endpoints_cluster: RwLock::default(),
             endpoints: RwLock::new(JsonBody::new(&EndpointsView::default())),
             label_index: RwLock::default(),
             endpoint_objects: RwLock::default(),
             endpoint_index: RwLock::default(),
             node_index: RwLock::default(),
-            latest_graph: RwLock::new(encode(&ServerMsg::Graph(Graph::default()))),
+            published: Mutex::new(Published { stale: true, ..Default::default() }),
             tx,
         })
     }
 
+    /// Takes a flow, unless it's a repeat of one in the history.
     pub fn ingest(&self, mut detail: FlowDetail) {
         self.resolve_endpoints(&mut detail);
-        let ev = {
+        let flow = {
             // The id is handed out, and the flow queued for the pages, under
             // the lock: `details` stays in id order (`flow_detail` relies on
             // it), and so do the pages' batches (they drop anything at or
             // below the newest id they have as a repeat).
             let mut d = self.details.lock().unwrap();
+            if !d.is_new(&detail) {
+                return;
+            }
             detail.event.id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let ev = detail.event.clone();
-            d.push(detail, self.history, self.history_bytes);
+            let flow = d.push(detail, self.history, self.history_bytes);
             let mut p = self.pending.lock().unwrap();
             if p.flows.len() >= MAX_PENDING {
                 p.flows.pop_front();
                 p.overflow += 1;
             }
-            p.flows.push_back(ev.clone());
-            ev
+            p.flows.push_back(flow.clone());
+            flow
         };
-        if now_ms().saturating_sub(ev.time_ms) <= MAX_FLOW_AGE_FOR_RATES_MS {
-            self.flows.lock().unwrap().record(&ev);
+        if now_ms().saturating_sub(flow.event.time_ms) <= MAX_FLOW_AGE_FOR_RATES_MS {
+            self.flows.lock().unwrap().record(&flow.event, &flow.src.labels, &flow.dst.labels);
         }
     }
 
@@ -331,49 +462,54 @@ impl AppState {
     /// Full record of a recent flow; ids are sequential, so this is an index.
     pub fn flow_detail(&self, id: u64) -> Option<FlowDetail> {
         let d = self.details.lock().unwrap();
-        d.index(id).map(|i| d.flows[i].clone())
+        let kept = &d.flows[d.index(id)?];
+        let mut detail = kept.detail.clone();
+        detail.source.labels = kept.src.labels.clone();
+        detail.destination.labels = kept.dst.labels.clone();
+        Some(detail)
     }
 
-    /// Time of the newest kept flow and the UUIDs of all kept flows, so a
-    /// reconnect to hubble-relay can resume without repeating any.
-    pub fn seen_flows(&self) -> (Option<i64>, HashSet<String>) {
+    /// Time of the newest kept flow, for a reconnect to hubble-relay to
+    /// resume from.
+    pub fn newest_flow_time(&self) -> Option<i64> {
+        self.details.lock().unwrap().flows.iter().map(|f| f.detail.event.time_ms).max()
+    }
+
+    /// The newest `limit` flows (and with `after`, only those with a higher
+    /// id): the id before the first of them, and that of the last.
+    pub fn newest_flows(&self, limit: usize, after: Option<u64>) -> (u64, u64) {
+        let newest = self.details.lock().unwrap().newest();
+        let limit = u64::try_from(limit).unwrap_or(u64::MAX);
+        (after.unwrap_or(0).max(newest.saturating_sub(limit)), newest)
+    }
+
+    /// The oldest flows after id `after` and up to `upto`, at most `CHUNK`.
+    pub fn flows_after(&self, after: u64, upto: u64) -> Vec<LabelledFlow> {
         let d = self.details.lock().unwrap();
-        let newest = d.flows.iter().map(|f| f.event.time_ms).max();
-        let uuids = d.flows.iter().filter(|f| !f.uuid.is_empty()).map(|f| f.uuid.clone()).collect();
-        (newest, uuids)
+        let Some(first) = d.flows.front().map(|f| f.detail.event.id) else { return Vec::new() };
+        let start = usize::try_from((after + 1).saturating_sub(first)).unwrap_or(usize::MAX);
+        d.flows.iter().skip(start).take(CHUNK).take_while(|f| f.detail.event.id <= upto).map(Kept::flow).collect()
     }
 
-    /// The newest flows, oldest first: at most `limit` (and at most what the
-    /// server keeps), and with `after`, only those with a higher id.
-    pub fn recent_flows(&self, limit: usize, after: Option<u64>) -> Vec<FlowEvent> {
-        let d = self.details.lock().unwrap();
-        let mut v: Vec<FlowEvent> = d
-            .flows
-            .iter()
-            .rev()
-            .take_while(|f| after.is_none_or(|a| f.event.id > a))
-            .take(limit)
-            .map(|f| f.event.clone())
-            .collect();
-        v.reverse();
-        v
-    }
-
-    /// The newest flows up to id `upto` that `want` accepts, oldest first, at
-    /// most `limit`. A long history takes a while to go through, so the lock
-    /// is only held for a part of it at a time.
-    pub async fn older_flows(&self, limit: usize, upto: u64, want: impl Fn(&FlowEvent) -> bool) -> Vec<FlowEvent> {
+    /// The newest flows up to id `upto` that `want` accepts (given the flow
+    /// and its endpoints' labels), oldest first, at most `limit`.
+    pub async fn older_flows(
+        &self,
+        limit: usize,
+        upto: u64,
+        want: impl Fn(&FlowEvent, &[String], &[String]) -> bool,
+    ) -> Vec<LabelledFlow> {
         let mut found = Vec::new();
         let mut next = Some(upto);
         while let Some(id) = next.filter(|_| found.len() < limit) {
             {
                 let d = self.details.lock().unwrap();
-                let newest = d.flows.back().map_or(0, |f| f.event.id);
-                let Some(end) = d.index(id.min(newest)) else { break };
-                let start = (end + 1).saturating_sub(SEARCH_CHUNK);
-                let chunk = d.flows.range(start..=end).rev().map(|f| &f.event);
-                found.extend(chunk.filter(|f| want(f)).take(limit - found.len()).cloned());
-                next = (start > 0).then(|| d.flows[start].event.id - 1);
+                let Some(end) = d.index(id.min(d.newest())) else { break };
+                let start = (end + 1).saturating_sub(CHUNK);
+                let wanted = |f: &&Kept| want(&f.detail.event, &f.src.labels, &f.dst.labels);
+                let chunk = d.flows.range(start..=end).rev().filter(wanted);
+                found.extend(chunk.take(limit - found.len()).map(Kept::flow));
+                next = (start > 0).then(|| d.flows[start].detail.event.id - 1);
             }
             tokio::task::yield_now().await;
         }
@@ -389,8 +525,24 @@ impl AppState {
         self.update_status(|s| {
             s.k8s_connected = h.k8s_connected();
             s.hubble_connected = h.hubble_connected;
+            s.unavailable_nodes = h.unavailable_nodes;
+            s.nodes_unknown = h.nodes_unknown;
+            s.policies_read = h.policies_read;
+            s.policy_problem = h.describe(&[Source::Policies]);
+            s.config_problem = h.describe(&[Source::Config, Source::NodeConfigs]);
             s.message = h.problems.values().map(String::as_str).collect::<Vec<_>>().join("\n");
         });
+    }
+
+    /// Waits for the pod inventory, for 10 seconds at most. Not for
+    /// `Status::k8s_connected`: anything Kubernetes refuses keeps that off.
+    pub async fn wait_for_inventory(&self) {
+        for _ in 0..20 {
+            if self.health.lock().unwrap().k8s_ready {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     pub fn update_status(&self, f: impl FnOnce(&mut Status)) {
@@ -410,17 +562,46 @@ impl AppState {
         encode(&ServerMsg::Status(self.status.read().unwrap().clone()))
     }
 
-    pub fn latest_graph_msg(&self) -> Arc<str> {
-        self.latest_graph.read().unwrap().clone()
+    /// The whole graph the pages have, and its number.
+    pub fn graph_msg(&self) -> (Arc<str>, u64) {
+        let mut p = self.published.lock().unwrap();
+        if p.stale {
+            *p = Published { graph: self.build_graph(), seq: p.seq + 1, whole: None, stale: false };
+        }
+        if p.whole.is_none() {
+            p.whole = Some(encode(&ServerMsg::Graph(p.graph.clone())));
+        }
+        (p.whole.clone().unwrap_or_default(), p.seq)
     }
 
-    /// The flows a page gets when it connects (see `recent_flows`), and the
-    /// newest id it then has. A page that reconnects to the same run passes
-    /// the newest id it has as `after`, and gets only the flows it missed.
-    pub fn snapshot_msg(&self, limit: usize, after: Option<u64>) -> (Arc<str>, u64) {
-        let flows = self.recent_flows(limit, after);
-        let newest = flows.last().map(|f| f.id).or(after).unwrap_or(0);
-        (encode(&ServerMsg::Flows(flows)), newest)
+    /// Sends the pages what changed on the map, if there are any pages.
+    fn publish_graph(&self) {
+        let mut p = self.published.lock().unwrap();
+        if self.tx.receiver_count() == 0 {
+            // The next page to connect gets a new one.
+            *p = Published { seq: p.seq, stale: true, ..Default::default() };
+            return;
+        }
+        if p.stale {
+            // A page is connecting, and about to get the whole graph.
+            return;
+        }
+        let delta = p.graph.diff(&self.build_graph());
+        let msg = encode(&ServerMsg::GraphDelta(delta.clone()));
+        // As the pages do, so the next delta is from what they have.
+        p.graph.apply(delta);
+        p.whole = None;
+        p.seq += 1;
+        let _ = self.tx.send(Push::Graph { seq: p.seq, delta: msg });
+    }
+
+    /// Cilium's `cluster-name`, from its config or else the endpoints' labels;
+    /// `None` until one of them has been read.
+    pub fn cluster_name(&self) -> Option<String> {
+        let config = self.config.read().unwrap();
+        let name = config.entries.iter().find(|e| e.key == "cluster-name").map(|e| e.value.clone());
+        name.or_else(|| self.endpoints_cluster.read().unwrap().clone())
+            .or_else(|| (!config.source.is_empty()).then(|| DEFAULT_CLUSTER.to_string()))
     }
 
     /// Pods from the inventory plus every endpoint seen in flows. Read-only:
@@ -462,9 +643,7 @@ impl AppState {
             }
             if n.is_multiple_of(4) {
                 self.flows.lock().unwrap().tick();
-                let msg = encode(&ServerMsg::Graph(self.build_graph()));
-                *self.latest_graph.write().unwrap() = msg.clone();
-                let _ = self.tx.send(Push::Message(msg));
+                self.publish_graph();
             }
         }
     }
@@ -477,7 +656,8 @@ impl AppState {
             return None;
         }
         let flows = Vec::from(flows);
-        let newest: Vec<&FlowEvent> = flows[flows.len().saturating_sub(MAX_FLOWS_PER_FLUSH)..].iter().collect();
+        let newest = &flows[flows.len().saturating_sub(MAX_FLOWS_PER_FLUSH)..];
+        let newest: Vec<&FlowEvent> = newest.iter().map(|f| &f.event).collect();
         let sample = encode_flows(&newest);
         Some(FlowBatch { flows, overflow, lost, sample })
     }
@@ -538,6 +718,20 @@ pub fn guess_workload(pod: &str) -> String {
 mod tests {
     use super::*;
 
+    impl AppState {
+        /// What a page starts with.
+        pub fn recent_flows(&self, limit: usize, after: Option<u64>) -> Vec<FlowEvent> {
+            let (mut after, upto) = self.newest_flows(limit, after);
+            let mut all = Vec::new();
+            loop {
+                let chunk = self.flows_after(after, upto);
+                let Some(last) = chunk.last() else { return all };
+                after = last.event.id;
+                all.extend(chunk.into_iter().map(|f| f.event));
+            }
+        }
+    }
+
     fn ingest_n(s: &AppState, n: usize) {
         for i in 0..n {
             let mut d = FlowDetail::default();
@@ -586,10 +780,142 @@ mod tests {
         ingest_n(&s, 500);
         let d = s.details.lock().unwrap();
         assert!(d.bytes <= one * 50 && d.flows.len() >= 40, "{} flows, {} bytes", d.flows.len(), d.bytes);
-        assert_eq!(d.bytes, d.flows.iter().map(flow_size).sum::<usize>());
-        assert_eq!(d.flows.back().unwrap().event.id, 500);
+        assert_eq!(d.bytes, d.flows.iter().map(|f| f.bytes).sum::<usize>());
+        assert_eq!(d.newest(), 500);
         drop(d);
         assert_eq!(s.flow_detail(499).unwrap().event.source, "ns/p498");
+    }
+
+    #[test]
+    fn repeats_are_dropped_while_the_flow_is_kept() {
+        let s = AppState::new(true, 3);
+        let ingest = |uuid: &str| s.ingest(FlowDetail { uuid: uuid.into(), ..Default::default() });
+        ["a", "b", "a", "", ""].into_iter().for_each(ingest);
+        assert_eq!(s.recent_flows(10, None).len(), 3, "b, and flows without a UUID are never repeats");
+        assert_eq!(s.next_id.load(Ordering::Relaxed), 5);
+        assert_eq!(s.details.lock().unwrap().seen.len(), 1, "a is out of the history");
+    }
+
+    #[test]
+    fn labels_are_shared_but_not_lost() {
+        let s = AppState::new(true, 10);
+        let labels = vec!["k8s:app=web".to_string(), "k8s:tier=front".to_string()];
+        for _ in 0..2 {
+            let mut d = FlowDetail::default();
+            d.source.labels = labels.clone();
+            s.ingest(d);
+        }
+        let flows = s.flows_after(0, 10);
+        assert!(Arc::ptr_eq(&flows[0].src, &flows[1].src));
+        assert_eq!((flows[0].event.src_label_set, flows[0].event.dst_label_set), (flows[0].src.id, 0));
+        assert_eq!(s.flow_detail(1).unwrap().source.labels, labels);
+    }
+
+    #[test]
+    fn pages_follow_the_graph_by_deltas() {
+        let s = AppState::new(true, 10);
+        let flow = |to: &str| {
+            let mut d = FlowDetail::default();
+            (d.event.source, d.event.destination, d.event.time_ms) = ("ns/a".into(), to.into(), now_ms());
+            s.ingest(d);
+        };
+        let whole = |msg: &str| match serde_json::from_str(msg).unwrap() {
+            ServerMsg::Graph(g) => g,
+            m => panic!("{m:?}"),
+        };
+        flow("ns/b");
+        s.publish_graph();
+        assert!(s.published.lock().unwrap().graph.nodes.is_empty(), "nobody to build it for");
+
+        // The first page still gets the graph as it is now.
+        let mut page = s.tx.subscribe();
+        let (msg, first) = s.graph_msg();
+        let mut graph = whole(&msg);
+        assert_eq!(graph.edges.len(), 1);
+        flow("ns/c");
+        s.publish_graph();
+        let Push::Graph { seq, delta } = page.try_recv().unwrap() else { panic!("not a delta") };
+        assert_eq!(seq, first + 1);
+        let ServerMsg::GraphDelta(delta) = serde_json::from_str(&delta).unwrap() else { panic!("not a delta") };
+        assert_eq!((delta.nodes.len(), delta.edges.len(), delta.traffic.len()), (1, 1, 0), "only what's new");
+        graph.apply(delta);
+        // Another page gets the same one whole.
+        let (msg, seq) = s.graph_msg();
+        assert_eq!((whole(&msg), seq), (graph, first + 1));
+        drop(page);
+        s.publish_graph();
+        assert!(s.published.lock().unwrap().stale);
+    }
+
+    #[test]
+    fn missing_nodes_do_not_take_hubble_down() {
+        let s = AppState::new(false, 10);
+        let status = || s.status.read().unwrap().clone();
+        s.update_health(|h| {
+            (h.k8s_ready, h.hubble_connected) = (true, true);
+            h.unavailable_nodes(12, &["worker-1".into(), "worker-2".into()]);
+        });
+        let st = status();
+        assert!(st.hubble_connected && st.k8s_connected);
+        assert_eq!(st.unavailable_nodes, 12);
+        assert_eq!(st.message, "hubble-relay can't reach 12 nodes, whose flows are missing: worker-1, worker-2, ...");
+        s.update_health(|h| h.unavailable_nodes(0, &[]));
+        assert_eq!((status().unavailable_nodes, status().message.as_str()), (0, ""));
+    }
+
+    #[test]
+    fn unknown_nodes_are_not_reachable_nodes() {
+        let s = AppState::new(false, 10);
+        let status = || s.status.read().unwrap().clone();
+        s.update_health(|h| h.unavailable_nodes(2, &["worker-1".into(), "worker-2".into()]));
+        s.update_health(|h| h.nodes_unknown("timed out"));
+        assert_eq!((status().unavailable_nodes, status().nodes_unknown), (0, true), "the old count is gone");
+        assert!(status().message.ends_with("flows may be missing: timed out"));
+        s.update_health(|h| h.unavailable_nodes(0, &[]));
+        assert_eq!((status().nodes_unknown, status().message.as_str()), (false, ""));
+    }
+
+    #[tokio::test]
+    async fn a_problem_elsewhere_does_not_hold_up_the_inventory() {
+        let s = AppState::new(false, 10);
+        let ready = || tokio::time::timeout(Duration::from_millis(100), s.wait_for_inventory());
+        assert!(ready().await.is_err());
+        s.update_health(|h| {
+            h.k8s_ready = true;
+            h.set(Source::Config, Err("forbidden".into()));
+        });
+        assert!(!s.status.read().unwrap().k8s_connected);
+        assert!(ready().await.is_ok());
+    }
+
+    #[test]
+    fn the_clusters_name_from_what_can_be_read() {
+        let s = AppState::new(false, 10);
+        assert_eq!(s.cluster_name(), None);
+        s.config.write().unwrap().source = "kube-system/cilium-config".into();
+        assert_eq!(s.cluster_name().as_deref(), Some("default"), "Cilium's own default");
+        *s.endpoints_cluster.write().unwrap() = Some("prod".into());
+        assert_eq!(s.cluster_name().as_deref(), Some("prod"));
+        let entry = |v: &str| common::ConfigEntry { key: "cluster-name".into(), value: v.into(), category: "".into() };
+        s.config.write().unwrap().entries = vec![entry("staging")];
+        assert_eq!(s.cluster_name().as_deref(), Some("staging"));
+    }
+
+    #[test]
+    fn a_policy_problem_shows_in_the_status() {
+        let s = AppState::new(false, 10);
+        s.update_health(|h| {
+            h.k8s_ready = true;
+            h.set(Source::Policies, Err("forbidden".into()));
+        });
+        let st = s.status.read().unwrap().clone();
+        assert_eq!(
+            (st.k8s_connected, st.policy_problem.as_str(), st.message.as_str()),
+            (false, "forbidden", "forbidden")
+        );
+        s.update_health(|h| h.set(Source::Policies, Ok(())));
+        let st = s.status.read().unwrap().clone();
+        assert_eq!((st.k8s_connected, st.policy_problem.as_str()), (true, ""));
     }
 
     #[test]
@@ -602,9 +928,10 @@ mod tests {
         s.hubble_lost(3);
         let b = s.take_batch().unwrap();
         assert_eq!((b.flows.len(), b.overflow, b.lost), (MAX_PENDING, 7, 3));
-        assert_eq!(b.flows.last().unwrap().id, 10 + MAX_PENDING as u64 + 7);
+        assert_eq!(b.flows.last().unwrap().event.id, 10 + MAX_PENDING as u64 + 7);
         let ServerMsg::Flows(sample) = serde_json::from_str(&b.sample).unwrap() else { panic!("not flows") };
-        assert_eq!(sample, b.flows[MAX_PENDING - MAX_FLOWS_PER_FLUSH..]);
+        let newest = b.flows[MAX_PENDING - MAX_FLOWS_PER_FLUSH..].iter().map(|f| f.event.clone());
+        assert_eq!(sample, newest.collect::<Vec<_>>());
         assert!(s.take_batch().is_none());
     }
 
@@ -612,14 +939,14 @@ mod tests {
     async fn searches_the_history() {
         let s = AppState::new(true, 5000);
         ingest_n(&s, 6000);
-        let ids = |v: Vec<FlowEvent>| v.iter().map(|f| f.id).collect::<Vec<_>>();
-        let every_1000th = |f: &FlowEvent| f.id.is_multiple_of(1000);
+        let ids = |v: Vec<LabelledFlow>| v.iter().map(|f| f.event.id).collect::<Vec<_>>();
+        let every_1000th = |f: &FlowEvent, _: &[String], _: &[String]| f.id.is_multiple_of(1000);
         // Flows 1001 to 6000 are left.
         assert_eq!(ids(s.older_flows(100, 5500, every_1000th).await), [2000, 3000, 4000, 5000]);
         assert_eq!(ids(s.older_flows(2, 9999, every_1000th).await), [5000, 6000]);
-        assert!(s.older_flows(100, 900, |_| true).await.is_empty());
-        assert_eq!(s.older_flows(usize::MAX, 6000, |_| true).await.len(), 5000);
-        assert!(AppState::new(true, 10).older_flows(5, 0, |_| true).await.is_empty());
+        assert!(s.older_flows(100, 900, |_, _, _| true).await.is_empty());
+        assert_eq!(s.older_flows(usize::MAX, 6000, |_, _, _| true).await.len(), 5000);
+        assert!(AppState::new(true, 10).older_flows(5, 0, |_, _, _| true).await.is_empty());
     }
 
     #[test]

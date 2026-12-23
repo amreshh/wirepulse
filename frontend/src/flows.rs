@@ -493,9 +493,10 @@ fn endpoint_section(ctx: Ctx, title: &'static str, e: EndpointDetail, prefix: &'
 }
 
 /// What the table row knows about a flow, for when the server no longer
-/// has the full record. Labels are the endpoints' current ones.
-fn partial_detail(e: &FlowEvent, ix: &EpIndex) -> FlowDetail {
-    let side = |id: &str, workload: &str, ip: &str, port: u32, identity: u32, dns: &str| EndpointDetail {
+/// has the full record. `src_labels` and `dst_labels` are those the flow came
+/// with; without them it's the endpoints' current ones.
+fn partial_detail(e: &FlowEvent, src_labels: &[String], dst_labels: &[String], ix: &EpIndex) -> FlowDetail {
+    let side = |id: &str, workload: &str, ip: &str, port: u32, identity: u32, labels: &[String]| EndpointDetail {
         id: id.into(),
         namespace: namespace_of(id).into(),
         pod: if namespace_of(id).is_empty() { String::new() } else { short_name(id).into() },
@@ -503,16 +504,20 @@ fn partial_detail(e: &FlowEvent, ix: &EpIndex) -> FlowDetail {
         identity,
         ip: ip.into(),
         port,
-        labels: ix.labels_for(id).into_owned(),
+        labels: ix.labels_or(labels, id).into_owned(),
         service: String::new(),
-        names: if dns.is_empty() { Vec::new() } else { vec![dns.into()] },
+        names: Vec::new(),
     };
     let (denied, allowed): (Vec<String>, Vec<String>) =
         e.policies.iter().cloned().partition(|p| p.starts_with("deny "));
+    let mut destination = side(&e.destination, &e.dst_workload, &e.dst_ip, e.dst_port, e.dst_identity, dst_labels);
+    if !e.dst_dns.is_empty() {
+        destination.names.push(e.dst_dns.clone());
+    }
     FlowDetail {
         event: e.clone(),
-        source: side(&e.source, &e.src_workload, &e.src_ip, e.src_port, e.src_identity, ""),
-        destination: side(&e.destination, &e.dst_workload, &e.dst_ip, e.dst_port, e.dst_identity, &e.dst_dns),
+        source: side(&e.source, &e.src_workload, &e.src_ip, e.src_port, e.src_identity, src_labels),
+        destination,
         allowed_by: allowed,
         denied_by: denied.iter().map(|p| p.trim_start_matches("deny ").to_string()).collect(),
         ..FlowDetail::default()
@@ -630,7 +635,10 @@ pub fn FlowDetailPanel(filters: FlowFilters) -> impl IntoView {
         let body = match detail.get() {
             Some((f, Some(d))) if Arc::ptr_eq(&f, &open) => detail_view(ctx, d, false).into_any(),
             Some((f, None)) if Arc::ptr_eq(&f, &open) => {
-                let d = ctx.index.with_untracked(|ix| partial_detail(&f, ix));
+                let d = ctx.store.with_untracked(|s| {
+                    let (src, dst) = s.labels(&f);
+                    ctx.index.with_untracked(|ix| partial_detail(&f, src, dst, ix))
+                });
                 detail_view(ctx, d, true).into_any()
             }
             _ => view! { <p class="muted">"Loading…"</p> }.into_any(),
@@ -772,7 +780,9 @@ mod tests {
             policies: vec!["shop/egress".into(), "deny shop/lockdown".into()],
             ..Default::default()
         };
-        let d = partial_detail(&e, &ix);
+        let own = ["cidr:1.1.1.1/32".to_string()];
+        assert_eq!(partial_detail(&e, &[], &own, &ix).destination.labels, own);
+        let d = partial_detail(&e, &[], &[], &ix);
         assert_eq!((d.source.namespace.as_str(), d.source.pod.as_str()), ("shop", "web-1"));
         assert_eq!(d.source.labels, ["k8s:app=web"]);
         assert_eq!((d.destination.pod.as_str(), d.destination.labels[0].as_str()), ("", "reserved:world"));

@@ -7,3 +7,6 @@ description = "Types and pure logic shared by the wirepulse backend and WASM fro
 
 [dependencies]
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

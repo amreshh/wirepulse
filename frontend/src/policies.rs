@@ -47,6 +47,10 @@ pub fn PoliciesTab() -> impl IntoView {
         ctx.policies.with(|ps| ps.iter().find(|p| p.key() == key).cloned())
     });
 
+    // Whether the list is all there is.
+    let problem = Memo::new(move |_| ctx.status.with(|s| s.policy_problem.clone()));
+    let read = Memo::new(move |_| ctx.status.with(|s| s.policies_read));
+
     let kind_btn = move |k: Option<PolicyKind>, label: &'static str| {
         view! {
             <button class:active=move || kind.get() == k on:click=move |_| kind.set(k)>
@@ -78,9 +82,18 @@ pub fn PoliciesTab() -> impl IntoView {
             <div class="split" class:has-open=move || open.get().is_some()>
                 <div class="list">
                     {move || {
+                        let p = problem.get();
+                        (!p.is_empty()).then(|| view! { <p class="note warn">{format!("Not up to date. {p}")}</p> })
+                    }}
+                    {move || {
                         let items = list.get();
                         if items.is_empty() {
-                            return view! { <p class="empty">"No policies found."</p> }.into_any();
+                            let text = if ctx.policies.with(|p| !p.is_empty()) || read.get() {
+                                "No policies found."
+                            } else {
+                                "The policies haven't been read."
+                            };
+                            return view! { <p class="empty">{text}</p> }.into_any();
                         }
                         items
                             .into_iter()
