@@ -1,6 +1,7 @@
 <!--
-Merging into main releases the next patch version. For a minor or major
-release, see "Version on main" at the top of .github/workflows/ci.yaml.
+Merging into main releases the next patch version, unless only the docs and
+.github/ changed. For a minor or major release, see "Version on main" at the
+top of .github/workflows/ci.yaml.
 -->
 
 ## What and why
