@@ -43,7 +43,11 @@ pub async fn refresh_loop(client: Client, state: Arc<AppState>) {
             store(&state, lists.objects(), &inv);
         }
         if let Some(problem) = problem {
-            state.update_health(|h| h.set(Source::Policies, problem));
+            let read = lists.all_read();
+            state.update_health(|h| {
+                h.policies_read = read;
+                h.set(Source::Policies, problem);
+            });
         }
         round = round.wrapping_add(1);
     }
@@ -72,6 +76,11 @@ impl Lists {
         } else {
             Err(problems.join("\n"))
         }
+    }
+
+    /// Whether every type has been listed at least once.
+    fn all_read(&self) -> bool {
+        self.0.iter().all(Option::is_some)
     }
 
     fn objects(&self) -> Vec<(PolicyKind, Value)> {
@@ -311,10 +320,12 @@ mod tests {
         let problem = l.update([ok(&["a", "b"]), Err("forbidden".into()), ok(&["n"])]).unwrap_err();
         assert_eq!(problem, "listing CiliumClusterwideNetworkPolicy (none read yet): forbidden");
         assert_eq!(names(&l), ["a", "b", "n"], "the others still show");
+        assert!(!l.all_read());
         assert_eq!(l.objects()[2].0, PolicyKind::NetworkPolicy);
         let problem = l.update([Err("away".into()), ok(&["c"]), ok(&[])]).unwrap_err();
         assert_eq!(problem, "listing CiliumNetworkPolicy (showing the last ones read): away");
         assert_eq!(names(&l), ["a", "b", "c"], "deleted ones do go");
+        assert!(l.all_read(), "each of them once");
         assert_eq!(l.update([ok(&["a"]), ok(&["c"]), ok(&[])]), Ok(()));
         assert_eq!(names(&l), ["a", "c"]);
     }

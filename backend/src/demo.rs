@@ -476,6 +476,7 @@ pub async fn run(state: Arc<AppState>) {
     state.update_status(|s| {
         s.hubble_connected = true;
         s.k8s_connected = true;
+        s.policies_read = true;
         s.message = "demo mode: synthetic cluster".into();
     });
 

@@ -168,7 +168,12 @@ pub fn App() -> impl IntoView {
 
     ws::connect(ctx);
     ws::watch(ctx, keep);
-    load_policies(ctx);
+    // Also as soon as the server has them.
+    let policies_read = Memo::new(move |_| ctx.status.with(|s| s.policies_read));
+    Effect::new(move |_| {
+        policies_read.track();
+        load_policies(ctx);
+    });
     set_interval(move || load_policies(ctx), 15_000);
     load_endpoints(ctx);
     set_interval(move || load_endpoints(ctx), 10_000);

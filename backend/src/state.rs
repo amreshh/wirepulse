@@ -89,6 +89,8 @@ pub enum Source {
 pub struct Health {
     /// Pods and namespaces have been listed once.
     pub k8s_ready: bool,
+    /// Every kind of policy has been listed once.
+    pub policies_read: bool,
     pub hubble_connected: bool,
     /// Nodes hubble-relay can't reach.
     unavailable_nodes: u32,
@@ -525,6 +527,7 @@ impl AppState {
             s.hubble_connected = h.hubble_connected;
             s.unavailable_nodes = h.unavailable_nodes;
             s.nodes_unknown = h.nodes_unknown;
+            s.policies_read = h.policies_read;
             s.policy_problem = h.describe(&[Source::Policies]);
             s.config_problem = h.describe(&[Source::Config, Source::NodeConfigs]);
             s.message = h.problems.values().map(String::as_str).collect::<Vec<_>>().join("\n");

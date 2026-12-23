@@ -104,7 +104,7 @@ matches by the labels it had then, so `label=` also finds the flows of pods that
 are gone. The map hides what doesn't match (switchable in the View menu). A
 connection there sums up many flows, and shows when one of those this page has
 matches: `!label=cidr:10.0.0.1/32` hides a connection to `world` only when it
-has no other flows.
+has no other flows. Verdicts other than `forwarded` count for a minute.
 
 ### Endpoints, policies and config
 

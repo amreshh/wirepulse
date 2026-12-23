@@ -43,6 +43,10 @@ fn highlight_ids(ctx: Ctx) -> BTreeSet<String> {
     ctx.graph.with(|g| g.nodes.iter().filter(|n| pods.contains(&n.id)).map(|n| group_id(n, level)).collect())
 }
 
+/// How long the map still finds a connection by a drop, or by another verdict
+/// only its flows have: what was fixed since shouldn't show for minutes.
+const VERDICT_SECS: u32 = 60;
+
 /// The part of the graph the filter lets through: connections whose flow
 /// matches, their endpoints, and (for filters about endpoints only) every
 /// matching pod, so idle pods still show.
@@ -100,7 +104,7 @@ fn filter_graph(g: &Graph, filter: &Filter, ix: &EpIndex, matching: &HashSet<(St
             },
             ports: ports.iter().map(|(p, n)| (p.as_str(), *n)).collect(),
             forwarded: e.flows_per_sec > 0.0 || e.total_flows > 0,
-            dropped: e.drops_per_sec > 0.0 || (e.total_drops > 0 && e.idle_secs < 60),
+            dropped: e.drops_per_sec > 0.0 || (e.total_drops > 0 && e.idle_secs < VERDICT_SECS),
             verdict: "",
             node: "",
             policies: &[],
@@ -158,7 +162,15 @@ pub fn MapTab() -> impl IntoView {
         if !needed {
             return HashSet::new();
         }
-        ctx.parsed.with(|f| ctx.store.with(|s| s.connections(f)))
+        ctx.parsed.with(|f| {
+            // As recent as the drops a connection shows for.
+            let since = if f.verdict_by_flow() {
+                ctx.graph.with(|g| g.generated_at_ms as i64) - i64::from(VERDICT_SECS) * 1000
+            } else {
+                0
+            };
+            ctx.store.with(|s| s.connections(f, since))
+        })
     });
     let agg = Memo::new(move |_| {
         let level = ctx.level.get();
@@ -1121,6 +1133,7 @@ mod tests {
         let mut g = graph();
         g.edges[1].target = "reserved:world".into();
         g.edges[1].dst_labels = vec!["cidr:10.0.0.1/32".into()];
+        g.edges[1].total_drops = 0;
         let world: HashSet<_> = [("shop/web-1".to_string(), "reserved:world".to_string())].into();
         let edges = |f: &str, matching: &HashSet<(String, String)>| {
             filter_graph(&g, &Filter::parse(f), &EpIndex::default(), matching).edges.len()
@@ -1130,8 +1143,12 @@ mod tests {
             assert_eq!((edges(f, &HashSet::new()), edges(f, &world)), (0, 1), "{f}");
         }
         // The rest of the filter still has to fit.
-        assert_eq!(edges("label=cidr:10.0.0.99/32 port=8080", &world), 1);
-        assert_eq!(edges("label=cidr:10.0.0.99/32 port=443", &world), 0);
+        assert_eq!(edges("label=cidr:10.0.0.99/32 ns=shop", &world), 1);
+        assert_eq!(edges("label=cidr:10.0.0.99/32 ns=pay", &world), 0);
+        // It has room for a few ports, and only knows forwarded and dropped.
+        for f in ["port=443", "protocol=udp", "verdict=audit", "verdict=error", "verdict=dropped verdict=audit"] {
+            assert_eq!((edges(f, &HashSet::new()), edges(f, &world)), (0, 1), "{f}");
+        }
         // Excluded: hidden, unless it has other flows. (The other connection
         // always shows.)
         assert_eq!(edges("!label=cidr:10.0.0.1/32", &HashSet::new()), 1);

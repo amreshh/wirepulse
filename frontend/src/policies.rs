@@ -49,9 +49,7 @@ pub fn PoliciesTab() -> impl IntoView {
 
     // Whether the list is all there is.
     let problem = Memo::new(move |_| ctx.status.with(|s| s.policy_problem.clone()));
-    let unread = Memo::new(move |_| {
-        ctx.policies.with(Vec::is_empty) && ctx.status.with(|s| !s.policy_problem.is_empty() || !s.k8s_connected)
-    });
+    let read = Memo::new(move |_| ctx.status.with(|s| s.policies_read));
 
     let kind_btn = move |k: Option<PolicyKind>, label: &'static str| {
         view! {
@@ -90,10 +88,10 @@ pub fn PoliciesTab() -> impl IntoView {
                     {move || {
                         let items = list.get();
                         if items.is_empty() {
-                            let text = if unread.get() {
-                                "The policies couldn't be read."
-                            } else {
+                            let text = if ctx.policies.with(|p| !p.is_empty()) || read.get() {
                                 "No policies found."
+                            } else {
+                                "The policies haven't been read."
                             };
                             return view! { <p class="empty">{text}</p> }.into_any();
                         }

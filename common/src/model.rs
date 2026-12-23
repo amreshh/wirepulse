@@ -300,7 +300,11 @@ pub struct Status {
     /// they can.
     #[serde(default)]
     pub policy_problem: String,
-    /// The same for Cilium's config and its overrides.
+    /// Every kind of policy has been listed, so that no policies means that
+    /// there are none.
+    #[serde(default)]
+    pub policies_read: bool,
+    /// The same as `policy_problem` for Cilium's config and its overrides.
     #[serde(default)]
     pub config_problem: String,
     /// Nodes hubble-relay can't reach: their flows are missing.
