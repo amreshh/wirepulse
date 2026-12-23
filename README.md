@@ -101,7 +101,10 @@ One filter bar is shared by the map, the traffic panel, Flows and Endpoints:
 Several terms of one kind match any of them, different kinds must all match.
 Suggestions come from live data, and clicking a label anywhere adds it. A flow
 matches by the labels it had then, so `label=` also finds the flows of pods that
-are gone. The map hides what doesn't match (switchable in the View menu).
+are gone. The map hides what doesn't match (switchable in the View menu). A
+connection there sums up many flows, and shows when one of those this page has
+matches: `!label=cidr:10.0.0.1/32` hides a connection to `world` only when it
+has no other flows.
 
 ### Endpoints, policies and config
 
@@ -236,7 +239,8 @@ Everything it needs is read-only (see `deploy/wirepulse.yaml`):
 
 If Kubernetes access fails, the map still works from flows alone. The status in
 the top right corner says what's wrong (hover over it), and how many nodes
-hubble-relay can't reach: their flows are missing.
+hubble-relay can't reach: their flows are missing. "Node status unknown" means
+that it doesn't say, which can be because a node hangs.
 
 ## How it works
 

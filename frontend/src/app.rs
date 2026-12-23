@@ -256,6 +256,11 @@ fn StatusBar() -> impl IntoView {
                         view! { <span class="badge warn">{format!("{nodes} missing")}</span> }
                     })
             }}
+            {move || {
+                ctx.status
+                    .with(|s| s.hubble_connected && s.nodes_unknown)
+                    .then(|| view! { <span class="badge warn">"node status unknown"</span> })
+            }}
             {dot("k8s", k8s_ok)}
         </div>
     }

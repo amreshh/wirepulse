@@ -9,9 +9,13 @@ const EDGE_TTL: Duration = Duration::from_secs(300);
 const MAX_PORTS: usize = 6;
 /// Where Linux starts to pick clients' ports from.
 const FIRST_CLIENT_PORT: u32 = 32768;
-/// Labels kept for an end of an edge that isn't a pod: the last few, as
-/// `world` has one for every CIDR and DNS name a policy mentions.
+/// Labels kept for an end of an edge that isn't a pod: `world` can have one
+/// for every CIDR and DNS name a policy mentions.
 const MAX_LABELS: usize = 16;
+/// With that many, a new one only takes the place of one that no flow had for
+/// this long. Otherwise a pod with more peers would swap them all the time,
+/// and every page would get the edge again.
+const LABEL_TTL: Duration = Duration::from_secs(60);
 /// Weight of the newest sample in the exponential moving average.
 const ALPHA: f32 = 0.4;
 
@@ -24,22 +28,26 @@ struct Acc {
     rate_drop: f32,
     ports: BTreeSet<String>,
     last_seen: Instant,
-    from_labels: Vec<String>,
-    to_labels: Vec<String>,
+    from_labels: Vec<(String, Instant)>,
+    to_labels: Vec<(String, Instant)>,
 }
 
-/// Adds the labels of `id` to `kept`, unless it's a pod: the pages know the
-/// pods' labels.
-fn keep_labels(kept: &mut Vec<String>, id: &str, labels: &[String]) {
+/// Adds the labels of `id` to `kept` (with when a flow last had them), unless
+/// it's a pod: the pages know the pods' labels.
+fn keep_labels(kept: &mut Vec<(String, Instant)>, id: &str, labels: &[String]) {
     if id.contains('/') {
         return;
     }
+    let now = Instant::now();
     for l in labels {
-        if !kept.contains(l) {
-            if kept.len() >= MAX_LABELS {
-                kept.remove(0);
+        if let Some((_, seen)) = kept.iter_mut().find(|(k, _)| k == l) {
+            *seen = now;
+        } else if kept.len() < MAX_LABELS {
+            kept.push((l.clone(), now));
+        } else if let Some(old) = kept.iter_mut().min_by_key(|(_, seen)| *seen) {
+            if now.duration_since(old.1) >= LABEL_TTL {
+                *old = (l.clone(), now);
             }
-            kept.push(l.clone());
         }
     }
 }
@@ -174,8 +182,8 @@ impl FlowAggregator {
                 total_drops: a.drop,
                 ports: a.ports.iter().cloned().collect(),
                 idle_secs: now.duration_since(a.last_seen).as_secs() as u32,
-                src_labels: a.from_labels.clone(),
-                dst_labels: a.to_labels.clone(),
+                src_labels: a.from_labels.iter().map(|(l, _)| l.clone()).collect(),
+                dst_labels: a.to_labels.iter().map(|(l, _)| l.clone()).collect(),
             })
             .collect()
     }
@@ -274,14 +282,28 @@ mod tests {
         let e = &a.edges()[0];
         assert_eq!((e.total_flows, e.total_drops), (1, 1));
         assert_eq!((&e.src_labels, &e.dst_labels), (&vec![], &cp), "the pages know a pod's");
-        // The newest of many.
-        for i in 0..100 {
-            let cidr = labels(&[&format!("cidr:10.0.0.{i}/32")]);
-            a.record(&ev("a/1", "reserved:world", Verdict::Forwarded, false), &web, &cidr);
-        }
-        let edges = a.edges();
-        let world = edges.iter().find(|e| e.target == "reserved:world").unwrap();
-        assert_eq!((world.dst_labels.len(), world.dst_labels[15].as_str()), (MAX_LABELS, "cidr:10.0.0.99/32"));
+    }
+
+    #[test]
+    fn labels_in_use_are_not_swapped() {
+        let mut a = FlowAggregator::default();
+        let to = |a: &mut FlowAggregator, cidr: usize| {
+            let world = [format!("cidr:10.0.0.{cidr}/32")];
+            a.record(&ev("a/1", "reserved:world", Verdict::Forwarded, false), &[], &world);
+            a.edges()[0].dst_labels.clone()
+        };
+        (0..MAX_LABELS).for_each(|i| drop(to(&mut a, i)));
+        let full = to(&mut a, 0);
+        assert_eq!(full.len(), MAX_LABELS);
+        assert_eq!(to(&mut a, 99), full, "no room, and all of them are recent");
+        // One wasn't used for a while.
+        let Some(long_ago) = Instant::now().checked_sub(LABEL_TTL) else {
+            return; // clock too close to boot
+        };
+        a.edges.values_mut().for_each(|e| e.to_labels[3].1 = long_ago);
+        let after = to(&mut a, 99);
+        assert_eq!(after[3], "cidr:10.0.0.99/32");
+        assert_eq!((&after[..3], &after[4..]), (&full[..3], &full[4..]));
     }
 
     #[test]

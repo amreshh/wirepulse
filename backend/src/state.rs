@@ -77,6 +77,7 @@ pub enum Source {
     Namespaces,
     Policies,
     Endpoints,
+    Config,
     NodeConfigs,
     Hubble,
     /// Nodes hubble-relay can't reach.
@@ -91,6 +92,8 @@ pub struct Health {
     pub hubble_connected: bool,
     /// Nodes hubble-relay can't reach.
     unavailable_nodes: u32,
+    /// It doesn't answer which.
+    nodes_unknown: bool,
     problems: BTreeMap<Source, String>,
 }
 
@@ -115,6 +118,7 @@ impl Health {
     /// doesn't list them all).
     pub fn unavailable_nodes(&mut self, n: u32, names: &[String]) {
         self.unavailable_nodes = n;
+        self.nodes_unknown = false;
         if n == 0 {
             return self.fixed(Source::HubbleNodes);
         }
@@ -124,6 +128,22 @@ impl Health {
             Source::HubbleNodes,
             format!("hubble-relay can't reach {nodes}, whose flows are missing: {}{more}", names.join(", ")),
         );
+    }
+
+    /// hubble-relay doesn't answer which nodes it can reach. What it said
+    /// before may be wrong by now.
+    pub fn nodes_unknown(&mut self, why: &str) {
+        self.unavailable_nodes = 0;
+        self.nodes_unknown = true;
+        self.problem(
+            Source::HubbleNodes,
+            format!("hubble-relay doesn't say which nodes it can reach, so flows may be missing: {why}"),
+        );
+    }
+
+    /// The problems of `sources`, one per line.
+    fn describe(&self, sources: &[Source]) -> String {
+        sources.iter().filter_map(|s| self.problems.get(s)).map(String::as_str).collect::<Vec<_>>().join("\n")
     }
 
     fn k8s_connected(&self) -> bool {
@@ -266,6 +286,9 @@ pub struct AppState {
     /// The objects behind `policies`, by `PolicyInfo::key`, for the YAML view.
     pub policy_objects: RwLock<HashMap<String, serde_json::Value>>,
     pub config: RwLock<ConfigView>,
+    /// The cluster's name in the endpoints' labels, for when Cilium's config
+    /// can't be read.
+    pub endpoints_cluster: RwLock<Option<String>>,
     /// `EndpointsView`.
     pub endpoints: RwLock<JsonBody>,
     /// The labels in `endpoints`, for the pages' filters.
@@ -363,6 +386,7 @@ impl AppState {
             policies: RwLock::new(JsonBody::new(&Vec::<PolicyInfo>::new())),
             policy_objects: RwLock::default(),
             config: RwLock::default(),
+            endpoints_cluster: RwLock::default(),
             endpoints: RwLock::new(JsonBody::new(&EndpointsView::default())),
             label_index: RwLock::default(),
             endpoint_objects: RwLock::default(),
@@ -500,9 +524,22 @@ impl AppState {
             s.k8s_connected = h.k8s_connected();
             s.hubble_connected = h.hubble_connected;
             s.unavailable_nodes = h.unavailable_nodes;
-            s.policy_problem = h.problems.get(&Source::Policies).cloned().unwrap_or_default();
+            s.nodes_unknown = h.nodes_unknown;
+            s.policy_problem = h.describe(&[Source::Policies]);
+            s.config_problem = h.describe(&[Source::Config, Source::NodeConfigs]);
             s.message = h.problems.values().map(String::as_str).collect::<Vec<_>>().join("\n");
         });
+    }
+
+    /// Waits for the pod inventory, for 10 seconds at most. Not for
+    /// `Status::k8s_connected`: anything Kubernetes refuses keeps that off.
+    pub async fn wait_for_inventory(&self) {
+        for _ in 0..20 {
+            if self.health.lock().unwrap().k8s_ready {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     pub fn update_status(&self, f: impl FnOnce(&mut Status)) {
@@ -555,11 +592,13 @@ impl AppState {
         let _ = self.tx.send(Push::Graph { seq: p.seq, delta: msg });
     }
 
-    /// Cilium's `cluster-name`; `None` until its config has been read.
+    /// Cilium's `cluster-name`, from its config or else the endpoints' labels;
+    /// `None` until one of them has been read.
     pub fn cluster_name(&self) -> Option<String> {
         let config = self.config.read().unwrap();
         let name = config.entries.iter().find(|e| e.key == "cluster-name").map(|e| e.value.clone());
-        name.or_else(|| (!config.source.is_empty()).then(|| DEFAULT_CLUSTER.to_string()))
+        name.or_else(|| self.endpoints_cluster.read().unwrap().clone())
+            .or_else(|| (!config.source.is_empty()).then(|| DEFAULT_CLUSTER.to_string()))
     }
 
     /// Pods from the inventory plus every endpoint seen in flows. Read-only:
@@ -819,6 +858,44 @@ mod tests {
         assert_eq!(st.message, "hubble-relay can't reach 12 nodes, whose flows are missing: worker-1, worker-2, ...");
         s.update_health(|h| h.unavailable_nodes(0, &[]));
         assert_eq!((status().unavailable_nodes, status().message.as_str()), (0, ""));
+    }
+
+    #[test]
+    fn unknown_nodes_are_not_reachable_nodes() {
+        let s = AppState::new(false, 10);
+        let status = || s.status.read().unwrap().clone();
+        s.update_health(|h| h.unavailable_nodes(2, &["worker-1".into(), "worker-2".into()]));
+        s.update_health(|h| h.nodes_unknown("timed out"));
+        assert_eq!((status().unavailable_nodes, status().nodes_unknown), (0, true), "the old count is gone");
+        assert!(status().message.ends_with("flows may be missing: timed out"));
+        s.update_health(|h| h.unavailable_nodes(0, &[]));
+        assert_eq!((status().nodes_unknown, status().message.as_str()), (false, ""));
+    }
+
+    #[tokio::test]
+    async fn a_problem_elsewhere_does_not_hold_up_the_inventory() {
+        let s = AppState::new(false, 10);
+        let ready = || tokio::time::timeout(Duration::from_millis(100), s.wait_for_inventory());
+        assert!(ready().await.is_err());
+        s.update_health(|h| {
+            h.k8s_ready = true;
+            h.set(Source::Config, Err("forbidden".into()));
+        });
+        assert!(!s.status.read().unwrap().k8s_connected);
+        assert!(ready().await.is_ok());
+    }
+
+    #[test]
+    fn the_clusters_name_from_what_can_be_read() {
+        let s = AppState::new(false, 10);
+        assert_eq!(s.cluster_name(), None);
+        s.config.write().unwrap().source = "kube-system/cilium-config".into();
+        assert_eq!(s.cluster_name().as_deref(), Some("default"), "Cilium's own default");
+        *s.endpoints_cluster.write().unwrap() = Some("prod".into());
+        assert_eq!(s.cluster_name().as_deref(), Some("prod"));
+        let entry = |v: &str| common::ConfigEntry { key: "cluster-name".into(), value: v.into(), category: "".into() };
+        s.config.write().unwrap().entries = vec![entry("staging")];
+        assert_eq!(s.cluster_name().as_deref(), Some("staging"));
     }
 
     #[test]

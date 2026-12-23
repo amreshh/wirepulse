@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 use tonic::transport::{Channel, Endpoint as GrpcEndpoint};
+use tonic::Code;
 use tracing::{info, warn};
 
 /// Flows requested from Hubble's ring buffer on connect, to fill the table.
@@ -29,6 +30,8 @@ const RESUME_OVERLAP_MS: i64 = 2_000;
 const NODES_REFRESH: Duration = Duration::from_secs(25);
 const NODES_PAUSE: Duration = Duration::from_secs(5);
 const NODES_TIMEOUT: Duration = Duration::from_secs(10);
+/// Times in a row it may not answer before what it said last is dropped.
+const NODES_ATTEMPTS: u32 = 3;
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -122,25 +125,45 @@ async fn stream(addr: &str, state: &AppState, connected: &mut bool) -> anyhow::R
 /// flow stream it only says so when the stream starts, or when a node fails,
 /// and never that a node is back. So it's asked, also when nothing changed.
 async fn watch_nodes(mut client: ObserverClient<Channel>, state: &AppState, changed: &Notify) -> Infallible {
+    let mut failures = 0;
     loop {
-        check_nodes(&mut client, state).await;
+        check_nodes(&mut client, state, &mut failures).await;
         // The relay asks every node in turn: not too often.
         tokio::time::sleep(NODES_PAUSE).await;
-        let _ = tokio::time::timeout(NODES_REFRESH, changed.notified()).await;
+        // It waits for every node, so one that hangs is likely why it fails:
+        // try again soon.
+        if failures == 0 {
+            let _ = tokio::time::timeout(NODES_REFRESH, changed.notified()).await;
+        }
     }
 }
 
-async fn check_nodes(client: &mut ObserverClient<Channel>, state: &AppState) {
+/// Asks once. `failures`: how often in a row there was no answer. After
+/// `NODES_ATTEMPTS`, what the relay said before no longer counts.
+async fn check_nodes(client: &mut ObserverClient<Channel>, state: &AppState, failures: &mut u32) {
     let status = tokio::time::timeout(NODES_TIMEOUT, client.server_status(ServerStatusRequest {})).await;
-    match status {
+    let why = match status {
         Ok(Ok(r)) => {
             let r = r.into_inner();
             // Not set: not a relay, or too old to say.
             let n = r.num_unavailable_nodes.unwrap_or_default();
-            state.update_health(|h| h.unavailable_nodes(n, &r.unavailable_nodes));
+            *failures = 0;
+            return state.update_health(|h| h.unavailable_nodes(n, &r.unavailable_nodes));
         }
-        Ok(Err(e)) => tracing::debug!(error = %e, "hubble-relay status failed"),
-        Err(_) => tracing::debug!("hubble-relay status timed out"),
+        // It never will.
+        Ok(Err(e)) if e.code() == Code::Unimplemented => {
+            *failures = 0;
+            return state.update_health(|h| h.unavailable_nodes(0, &[]));
+        }
+        Ok(Err(e)) => e.message().to_string(),
+        Err(_) => "timed out".to_string(),
+    };
+    *failures = failures.saturating_add(1);
+    if *failures == NODES_ATTEMPTS {
+        warn!(error = why, "hubble-relay doesn't say which nodes it can reach");
+    }
+    if *failures >= NODES_ATTEMPTS {
+        state.update_health(|h| h.nodes_unknown(&why));
     }
 }
 
@@ -480,8 +503,8 @@ mod relay_tests {
     #[derive(Default)]
     struct FakeRelay {
         requests: Arc<Mutex<Vec<GetFlowsRequest>>>,
-        /// Whether it was asked for its status.
-        asked: std::sync::atomic::AtomicBool,
+        /// How often it was asked for its status.
+        asked: std::sync::atomic::AtomicU32,
     }
 
     fn ep(ns: &str, pod: &str, labels: &[&str], workload: &str) -> Endpoint {
@@ -597,8 +620,14 @@ mod relay_tests {
             &self,
             _: Request<ServerStatusRequest>,
         ) -> Result<Response<ServerStatusResponse>, Status> {
-            // Unreachable at first, then back.
-            let first = !self.asked.swap(true, std::sync::atomic::Ordering::Relaxed);
+            // A node is unreachable at first. Later it hangs, and so does the
+            // relay, for three times. Then it's back.
+            let first = match self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                0 => true,
+                1..=3 => return Err(Status::deadline_exceeded("a node hangs")),
+                4 => false,
+                _ => return Err(Status::unimplemented("no such thing")),
+            };
             Ok(Response::new(ServerStatusResponse {
                 num_unavailable_nodes: Some(first.into()),
                 unavailable_nodes: if first { vec!["worker-2".into()] } else { vec![] },
@@ -618,12 +647,22 @@ mod relay_tests {
         );
         let state = crate::state::AppState::new(false, 10);
         let mut client = ObserverClient::connect(format!("http://{addr}")).await.unwrap();
-        check_nodes(&mut client, &state).await;
-        let status = state.status.read().unwrap().clone();
-        assert_eq!(status.unavailable_nodes, 1);
-        assert_eq!(status.message, "hubble-relay can't reach 1 node, whose flows are missing: worker-2");
-        check_nodes(&mut client, &state).await;
-        assert_eq!(state.status.read().unwrap().unavailable_nodes, 0);
+        let mut failures = 0;
+        let mut seen = Vec::new();
+        let mut messages = Vec::new();
+        for _ in 0..6 {
+            check_nodes(&mut client, &state, &mut failures).await;
+            let s = state.status.read().unwrap().clone();
+            seen.push((failures, s.unavailable_nodes, s.nodes_unknown));
+            messages.push(s.message);
+        }
+        // Once or twice without an answer changes nothing, the third time it
+        // no longer counts what the relay said before.
+        assert_eq!(seen[..4], [(0, 1, false), (1, 1, false), (2, 1, false), (3, 0, true)]);
+        assert_eq!(seen[4..], [(0, 0, false), (0, 0, false)], "back, and a relay that can't tell");
+        assert_eq!(messages[0], "hubble-relay can't reach 1 node, whose flows are missing: worker-2");
+        assert!(messages[3].ends_with("flows may be missing: a node hangs"), "{}", messages[3]);
+        assert_eq!(messages[4], "");
     }
 
     #[tokio::test]

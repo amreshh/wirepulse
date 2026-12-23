@@ -133,6 +133,26 @@ impl Filter {
         self.terms.iter().any(|t| !t.kind.is_endpoint())
     }
 
+    /// The terms a connection on the map answers by itself, without its flows:
+    /// it knows its ends and ports, but only some of their labels, and not
+    /// which address, DNS name, node or policy each of its flows had.
+    /// `None` when that's all of them.
+    pub fn without_flow_details(&self) -> Option<Filter> {
+        let known = |t: &&Term| {
+            matches!(
+                t.kind,
+                Kind::Pod(_)
+                    | Kind::Namespace(_)
+                    | Kind::Workload(_)
+                    | Kind::Port(_)
+                    | Kind::Protocol(_)
+                    | Kind::Verdict(_)
+            )
+        };
+        let terms: Vec<Term> = self.terms.iter().filter(known).cloned().collect();
+        (terms.len() < self.terms.len()).then_some(Filter { terms, errors: Vec::new() })
+    }
+
     /// Evaluates every term with `eval`, OR-ing positive terms within a
     /// (kind, side) group and AND-ing everything else. Without `by_side`,
     /// groups are by kind alone.

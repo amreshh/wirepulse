@@ -121,7 +121,8 @@ pub struct Edge {
     /// Seconds since the last flow on this edge.
     pub idle_secs: u32,
     /// The labels Hubble gave an end that isn't a pod (`cidr:10.0.0.0/8`,
-    /// `reserved:kube-apiserver`), the last few: its id doesn't tell them.
+    /// `reserved:kube-apiserver`): its id doesn't tell them. Not all of them
+    /// when there are many.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub src_labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -299,9 +300,15 @@ pub struct Status {
     /// they can.
     #[serde(default)]
     pub policy_problem: String,
+    /// The same for Cilium's config and its overrides.
+    #[serde(default)]
+    pub config_problem: String,
     /// Nodes hubble-relay can't reach: their flows are missing.
     #[serde(default)]
     pub unavailable_nodes: u32,
+    /// hubble-relay doesn't answer which nodes it can reach.
+    #[serde(default)]
+    pub nodes_unknown: bool,
 }
 
 /// The labels behind the label sets in flows (`FlowEvent::src_label_set`).

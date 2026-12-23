@@ -27,12 +27,7 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn refresh_loop(client: Client, state: Arc<AppState>) {
     // Pod selection needs the inventory; give the watchers a moment first.
-    for _ in 0..20 {
-        if state.status.read().unwrap().k8s_connected {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    state.wait_for_inventory().await;
     let mut tick = tokio::time::interval(ROUND);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut lists = Lists::default();

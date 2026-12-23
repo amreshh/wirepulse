@@ -29,12 +29,7 @@ const FIRST_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn refresh_loop(client: Client, state: Arc<AppState>) {
     // Workload names and fallback labels come from the pod inventory.
-    for _ in 0..20 {
-        if state.status.read().unwrap().k8s_connected {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    state.wait_for_inventory().await;
     let mut endpoints: Option<Watched> = None;
     // Only watched while there are no CiliumEndpoints.
     let mut slices: Option<Watched> = None;
@@ -222,6 +217,11 @@ impl EndpointObject {
     }
 }
 
+/// The cluster's name, which Cilium adds to its endpoints' labels.
+fn cluster_label(e: &EndpointInfo) -> Option<&str> {
+    e.labels.iter().find_map(|l| l.strip_prefix("k8s:io.cilium.k8s.policy.cluster="))
+}
+
 /// Saves the endpoints, filling in workloads and fallback labels from the
 /// pod inventory.
 pub fn store(state: &AppState, source: &str, parsed: Vec<Parsed>) {
@@ -230,6 +230,9 @@ pub fn store(state: &AppState, source: &str, parsed: Vec<Parsed>) {
     for (e, o) in parsed {
         objects.insert(e.id.clone(), o);
         endpoints.push(e);
+    }
+    if let Some(cluster) = endpoints.iter().find_map(cluster_label) {
+        *state.endpoints_cluster.write().unwrap() = Some(cluster.to_string());
     }
     let view = build_view(source, endpoints, &state.inventory.read().unwrap());
     *state.endpoint_index.write().unwrap() = EndpointIndex::new(&view.endpoints);
@@ -436,7 +439,7 @@ mod tests {
         let cep = object(json!({
             "apiVersion": "cilium.io/v2", "kind": "CiliumEndpoint",
             "metadata": {"name": "web-1", "namespace": "shop"},
-            "status": {"identity": {"id": 7, "labels": ["k8s:app=web"]}}
+            "status": {"identity": {"id": 7, "labels": ["k8s:app=web", "k8s:io.cilium.k8s.policy.cluster=prod"]}}
         }));
         let ces = object(json!({
             "apiVersion": "cilium.io/v2", "kind": "CiliumEndpointSlice", "metadata": {"name": "s"},
@@ -449,6 +452,7 @@ mod tests {
         let before = view(&s);
         store_again(&s);
         assert_eq!((view(&s), before.endpoints.len()), (before, 1));
+        assert_eq!(s.cluster_name().as_deref(), Some("prod"));
         store(&s, "CiliumEndpointSlice", parsed_ces(Arc::new(ces)));
         let before = view(&s);
         store_again(&s);

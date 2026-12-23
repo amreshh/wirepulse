@@ -1,6 +1,7 @@
 //! Cilium agent configuration: the `cilium-config` ConfigMap plus any
 //! `CiliumNodeConfig` overrides.
 
+use crate::k8s::reason;
 use crate::state::{AppState, Source};
 use common::selector::LabelSelector;
 use common::{config_category, ConfigEntry, ConfigView, NodeConfigOverride};
@@ -9,29 +10,57 @@ use kube::api::{ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use kube::{Api, Client};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
+/// How long an answer may take: without one, the config shown gets old.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
 pub async fn refresh_loop(client: Client, state: Arc<AppState>, namespace: String, name: String) {
+    let cms: Api<ConfigMap> = Api::namespaced(client.clone(), &namespace);
+    let source = format!("{namespace}/{name}");
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     loop {
         tick.tick().await;
-        let cms: Api<ConfigMap> = Api::namespaced(client.clone(), &namespace);
-        let data = match cms.get(&name).await {
-            Ok(cm) => cm.data.unwrap_or_default(),
-            Err(e) => {
-                warn!(error = %e, %namespace, %name, "reading cilium config failed");
-                continue;
-            }
-        };
-        let overrides = load_node_configs(&client).await;
-        let problem = overrides.as_ref().map(|_| ()).map_err(|e| format!("listing CiliumNodeConfig: {e}"));
-        // A list that fails doesn't mean that the overrides are gone.
-        let overrides = overrides.unwrap_or_else(|_| state.config.read().unwrap().overrides.clone());
-        state.update_health(|h| h.set(Source::NodeConfigs, problem));
-        *state.config.write().unwrap() = build_view(format!("{namespace}/{name}"), &data, overrides);
+        let config = async { cms.get(&name).await.map(|cm| cm.data.unwrap_or_default()).map_err(|e| reason(&e)) };
+        let (config, overrides) = tokio::join!(in_time(config), in_time(load_node_configs(&client)));
+        store(&state, &source, config, overrides);
     }
+}
+
+async fn in_time<T>(answer: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    tokio::time::timeout(TIMEOUT, answer).await.unwrap_or_else(|_| Err("timed out".into()))
+}
+
+/// Saves what could be read. What couldn't stays as it was, and the status
+/// says why: neither is gone because it can't be read, and one can work
+/// without the other.
+fn store(
+    state: &AppState,
+    source: &str,
+    config: Result<BTreeMap<String, String>, String>,
+    overrides: Result<Vec<NodeConfigOverride>, String>,
+) {
+    let (config_state, overrides_state) = {
+        let mut view = state.config.write().unwrap();
+        let config = config.map(|data| {
+            view.source = source.to_string();
+            view.entries = entries(data.iter());
+        });
+        let read = if view.source.is_empty() { "not read yet" } else { "showing what was last read" };
+        let config = config.map_err(|e| format!("reading the ConfigMap {source} ({read}): {e}"));
+        let overrides = overrides.map(|o| view.overrides = o).map_err(|e| format!("listing CiliumNodeConfig: {e}"));
+        (config, overrides)
+    };
+    for problem in [&config_state, &overrides_state].into_iter().filter_map(|r| r.as_ref().err()) {
+        warn!("{problem}");
+    }
+    state.update_health(|h| {
+        h.set(Source::Config, config_state);
+        h.set(Source::NodeConfigs, overrides_state);
+    });
 }
 
 async fn load_node_configs(client: &Client) -> Result<Vec<NodeConfigOverride>, String> {
@@ -45,10 +74,7 @@ async fn load_node_configs(client: &Client) -> Result<Vec<NodeConfigOverride>, S
                 return Ok(objects.filter_map(|v| parse_node_config(&v)).collect());
             }
             Err(kube::Error::Api(s)) if s.is_not_found() => continue,
-            Err(e) => {
-                warn!(error = %e, "listing CiliumNodeConfig failed");
-                return Err(crate::k8s::reason(&e));
-            }
+            Err(e) => return Err(reason(&e)),
         }
     }
     Ok(Vec::new())
@@ -88,6 +114,38 @@ pub fn parse_node_config(obj: &Value) -> Option<NodeConfigOverride> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn what_cannot_be_read_stays_and_says_why() {
+        let s = AppState::new(false, 10);
+        s.update_health(|h| h.k8s_ready = true);
+        let data = |v: &str| Ok(BTreeMap::from([("cluster-name".to_string(), v.to_string())]));
+        let over = |name: &str| NodeConfigOverride {
+            namespace: "kube-system".into(),
+            name: name.into(),
+            node_selector: String::new(),
+            entries: vec![],
+        };
+        let problem = || {
+            let s = s.status.read().unwrap();
+            (s.k8s_connected, s.config_problem.clone())
+        };
+        let view = || s.config.read().unwrap().clone();
+
+        // Never read: the overrides show all the same.
+        store(&s, "ns/cm", Err("forbidden".into()), Ok(vec![over("gpu")]));
+        assert_eq!(problem(), (false, "reading the ConfigMap ns/cm (not read yet): forbidden".into()));
+        assert_eq!((view().entries.len(), view().overrides.len(), s.cluster_name()), (0, 1, None));
+        store(&s, "ns/cm", data("prod"), Ok(vec![over("gpu"), over("arm")]));
+        assert_eq!(problem(), (true, String::new()));
+        // Both away later.
+        store(&s, "ns/cm", Err("away".into()), Err("away".into()));
+        assert_eq!((view().entries[0].value.as_str(), view().overrides.len()), ("prod", 2));
+        assert_eq!(
+            problem().1,
+            "reading the ConfigMap ns/cm (showing what was last read): away\nlisting CiliumNodeConfig: away"
+        );
+    }
 
     #[test]
     fn node_config() {

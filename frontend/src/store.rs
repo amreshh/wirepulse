@@ -103,6 +103,19 @@ impl FlowStore {
         }
     }
 
+    /// The connections (source, destination) that have a flow here that passes
+    /// `filter`. None while the store still has another filter.
+    pub fn connections(&self, filter: &Filter) -> HashSet<(String, String)> {
+        if filter.is_empty() || *filter != self.filter {
+            return HashSet::new();
+        }
+        // A reply belongs to the connection the other way round, whose own
+        // flows are here as well.
+        let flows = self.matching.iter().filter(|f| f.is_reply != Some(true));
+        let ends: HashSet<(&str, &str)> = flows.map(|f| (f.source.as_str(), f.destination.as_str())).collect();
+        ends.into_iter().map(|(s, d)| (s.to_string(), d.to_string())).collect()
+    }
+
     pub fn limit(&self) -> usize {
         self.limit
     }
@@ -469,6 +482,23 @@ mod tests {
         s.reconnected();
         s.update_labels(LabelUpdate { sets: vec![labels(9, "k8s:app=new")], gone: vec![] });
         assert!(s.labels.gone.is_empty());
+    }
+
+    #[test]
+    fn connections_of_the_matching_flows() {
+        let ix = EpIndex::default();
+        let mut s = FlowStore::new(10);
+        let to = Filter::parse("pod=busybox");
+        s.set_filter(to.clone(), &ix);
+        s.push(traffic(1, 100), &ix);
+        let reply = FlowEvent { is_reply: Some(true), ..flow(101, "kube-system/coredns-1", "test/busybox") };
+        s.push(vec![reply], &ix);
+        let busybox = [("test/busybox".to_string(), "kube-system/coredns-1".to_string())];
+        assert_eq!(s.connections(&to), busybox.into());
+        // The map has a new filter before the store does.
+        assert!(s.connections(&Filter::parse("pod=web")).is_empty());
+        s.set_filter(Filter::default(), &ix);
+        assert!(s.connections(&Filter::default()).is_empty());
     }
 
     #[test]
