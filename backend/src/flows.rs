@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 /// Edges with no traffic for this long are removed from the map.
 const EDGE_TTL: Duration = Duration::from_secs(300);
 const MAX_PORTS: usize = 6;
+/// Where Linux starts to pick clients' ports from.
+const FIRST_CLIENT_PORT: u32 = 32768;
 /// Weight of the newest sample in the exponential moving average.
 const ALPHA: f32 = 0.4;
 
@@ -37,8 +39,12 @@ impl Default for FlowAggregator {
 
 impl FlowAggregator {
     pub fn record(&mut self, ev: &FlowEvent) {
-        // Replies would draw every connection twice, in both directions.
-        if ev.is_reply {
+        let dropped = matches!(ev.verdict, Verdict::Dropped | Verdict::Error);
+        let reply = ev.is_reply.unwrap_or_else(|| self.looks_like_reply(ev));
+        // Replies would draw every connection twice, in both directions. A
+        // dropped one still counts, for the connection it belongs to; Hubble
+        // never says that a drop was a reply.
+        if reply && !dropped {
             return;
         }
         if !ev.src_workload.is_empty() {
@@ -47,7 +53,9 @@ impl FlowAggregator {
         if !ev.dst_workload.is_empty() {
             self.workloads.insert(ev.destination.clone(), ev.dst_workload.clone());
         }
-        let acc = self.edges.entry((ev.source.clone(), ev.destination.clone())).or_insert_with(|| Acc {
+        let (from, to, port) =
+            if reply { (&ev.destination, &ev.source, ev.src_port) } else { (&ev.source, &ev.destination, ev.dst_port) };
+        let acc = self.edges.entry((from.clone(), to.clone())).or_insert_with(|| Acc {
             fwd: 0,
             drop: 0,
             prev_fwd: 0,
@@ -57,14 +65,39 @@ impl FlowAggregator {
             ports: BTreeSet::new(),
             last_seen: Instant::now(),
         });
-        match ev.verdict {
-            Verdict::Dropped | Verdict::Error => acc.drop += 1,
-            _ => acc.fwd += 1,
+        if dropped {
+            acc.drop += 1;
+        } else {
+            acc.fwd += 1;
         }
         acc.last_seen = Instant::now();
-        if ev.dst_port > 0 && acc.ports.len() < MAX_PORTS {
-            acc.ports.insert(format!("{}/{}", ev.protocol, ev.dst_port));
+        if port > 0 && acc.ports.len() < MAX_PORTS {
+            acc.ports.insert(format!("{}/{port}", ev.protocol));
         }
+    }
+
+    /// Best guess for a flow Hubble couldn't tell the direction of: drops, and
+    /// what Cilium saw before it looked the connection up (such as packets
+    /// from an overlay, with monitor aggregation off).
+    fn looks_like_reply(&self, ev: &FlowEvent) -> bool {
+        // Only a connection's first packet has SYN without ACK, and only the
+        // answer to it has both.
+        if ev.tcp_flags.split(' ').any(|f| f == "SYN") {
+            return ev.tcp_flags.split(' ').any(|f| f == "ACK");
+        }
+        if ev.src_port == 0 || ev.dst_port == 0 {
+            return false;
+        }
+        let serves = |from: &str, to: &str, port: u32| {
+            self.edges
+                .get(&(from.to_string(), to.to_string()))
+                .is_some_and(|a| a.ports.contains(&format!("{}/{port}", ev.protocol)))
+        };
+        // From a port the other side is known to connect to.
+        if serves(&ev.destination, &ev.source, ev.src_port) {
+            return !serves(&ev.source, &ev.destination, ev.dst_port);
+        }
+        ev.src_port < FIRST_CLIENT_PORT && ev.dst_port >= FIRST_CLIENT_PORT
     }
 
     /// Updates the moving averages and drops expired edges. The averages
@@ -128,7 +161,7 @@ mod tests {
             protocol: "TCP".into(),
             dst_port: 80,
             verdict: v,
-            is_reply: reply,
+            is_reply: Some(reply),
             ..Default::default()
         }
     }
@@ -154,6 +187,48 @@ mod tests {
         // No new traffic: the rate decays.
         a.tick();
         assert!(a.edges()[0].flows_per_sec < r0);
+    }
+
+    #[test]
+    fn guesses_the_direction_hubble_did_not_know() {
+        let unknown = |s: &str, d: &str, ports: (u32, u32), flags: &str, v: Verdict| FlowEvent {
+            src_port: ports.0,
+            dst_port: ports.1,
+            tcp_flags: flags.into(),
+            is_reply: None,
+            ..ev(s, d, v, false)
+        };
+        let edges = |evs: &[FlowEvent]| {
+            let mut a = FlowAggregator::default();
+            evs.iter().for_each(|e| a.record(e));
+            let mut v: Vec<_> = a
+                .edges()
+                .into_iter()
+                .map(|e| (e.source, e.target, e.total_flows, e.total_drops, e.ports.join(" ")))
+                .collect();
+            v.sort();
+            v
+        };
+        let edge = |s: &str, d: &str, f, n, p: &str| (s.to_string(), d.to_string(), f, n, p.to_string());
+        let (fwd, drop) = (Verdict::Forwarded, Verdict::Dropped);
+
+        // A request is drawn, its answers aren't.
+        assert_eq!(edges(&[unknown("c", "s", (40000, 80), "ACK", fwd)]), [edge("c", "s", 1, 0, "TCP/80")]);
+        assert!(edges(&[unknown("s", "c", (80, 40000), "ACK PSH", fwd)]).is_empty());
+        assert!(edges(&[unknown("s", "c", (50000, 40000), "SYN ACK", fwd)]).is_empty());
+        // The flags decide, whatever the ports say.
+        assert_eq!(edges(&[unknown("c", "s", (80, 40000), "SYN", fwd)]), [edge("c", "s", 1, 0, "TCP/40000")]);
+        // A drop always counts; that of an answer for the connection it's part of.
+        assert_eq!(edges(&[unknown("c", "s", (40000, 80), "SYN", drop)]), [edge("c", "s", 0, 1, "TCP/80")]);
+        assert_eq!(edges(&[unknown("s", "c", (80, 40000), "ACK", drop)]), [edge("c", "s", 0, 1, "TCP/80")]);
+        // A high port that the other side is known to connect to.
+        let request = FlowEvent { dst_port: 50051, ..ev("c", "s", fwd, false) };
+        assert_eq!(
+            edges(&[request, unknown("s", "c", (50051, 40000), "ACK", fwd)]),
+            [edge("c", "s", 1, 0, "TCP/50051")]
+        );
+        // Without ports (ICMP) there's nothing to go by.
+        assert_eq!(edges(&[unknown("a", "b", (0, 0), "", drop)]), [edge("a", "b", 0, 1, "")]);
     }
 
     #[test]

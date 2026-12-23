@@ -7,15 +7,16 @@ use crate::map::MapTab;
 use crate::policies::PoliciesTab;
 use crate::settings::{self, ViewSettings};
 use crate::store::FlowStore;
-use crate::util::{get_json, set_interval};
+use crate::util::{get_json, get_json_if_changed, set_interval};
 use crate::ws;
 use common::aggregate::Level;
 use common::filter::Filter;
+use common::flow::{EpIndex, Scope};
 use common::{ConfigView, EndpointsView, FlowEvent, Graph, Info, PolicyInfo, Status};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use std::borrow::Cow;
-use std::collections::HashMap;
+use send_wrapper::SendWrapper;
+use web_sys::WebSocket;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -24,24 +25,6 @@ pub enum Tab {
     Endpoints,
     Policies,
     Config,
-}
-
-/// Per-endpoint data the filters need, keyed by map id (`namespace/pod`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct EpIndex {
-    pub labels: HashMap<String, Vec<String>>,
-    pub identity: HashMap<String, u32>,
-}
-
-impl EpIndex {
-    /// Labels for an id; reserved entities get their `reserved:` label.
-    /// Borrowed when known: filters ask for every flow they check.
-    pub fn labels_for(&self, id: &str) -> Cow<'_, [String]> {
-        if let Some(l) = self.labels.get(id) {
-            return Cow::Borrowed(l);
-        }
-        Cow::Owned(id.strip_prefix("reserved:").map(|e| vec![format!("reserved:{e}")]).unwrap_or_default())
-    }
 }
 
 /// All shared state. Every field is a signal, so the struct is `Copy` and
@@ -53,6 +36,8 @@ pub struct Ctx {
     pub store: RwSignal<FlowStore>,
     pub status: RwSignal<Status>,
     pub connected: RwSignal<bool>,
+    /// The open connection to the server (see `ws`).
+    pub socket: RwSignal<Option<SendWrapper<WebSocket>>>,
     pub policies: RwSignal<Vec<PolicyInfo>>,
     pub config: RwSignal<Option<ConfigView>>,
     pub info: RwSignal<Info>,
@@ -68,6 +53,11 @@ pub struct Ctx {
     pub parsed: Memo<Filter>,
     pub endpoints: RwSignal<EndpointsView>,
     pub index: Memo<EpIndex>,
+    /// The part of the map the traffic panel shows.
+    pub scope: RwSignal<Option<Scope>>,
+    /// The versions of `policies` and `endpoints` this page has.
+    policies_etag: StoredValue<String>,
+    endpoints_etag: StoredValue<String>,
     pub paused: RwSignal<bool>,
     /// Map look and panel preferences, saved in the browser.
     pub view: RwSignal<ViewSettings>,
@@ -100,8 +90,9 @@ impl Ctx {
 
 pub fn load_endpoints(ctx: Ctx) {
     spawn_local(async move {
-        match get_json::<EndpointsView>("/api/endpoints").await {
-            Ok(v) => ctx.endpoints.set(v),
+        match get_json_if_changed::<EndpointsView>("/api/endpoints", ctx.endpoints_etag).await {
+            Ok(Some(v)) => ctx.endpoints.set(v),
+            Ok(None) => {}
             Err(e) => leptos::logging::warn!("{e}"),
         }
     });
@@ -109,8 +100,9 @@ pub fn load_endpoints(ctx: Ctx) {
 
 pub fn load_policies(ctx: Ctx) {
     spawn_local(async move {
-        match get_json::<Vec<PolicyInfo>>("/api/policies").await {
-            Ok(p) => ctx.policies.set(p),
+        match get_json_if_changed::<Vec<PolicyInfo>>("/api/policies", ctx.policies_etag).await {
+            Ok(Some(p)) => ctx.policies.set(p),
+            Ok(None) => {}
             Err(e) => leptos::logging::warn!("{e}"),
         }
     });
@@ -144,24 +136,7 @@ pub fn App() -> impl IntoView {
     let filter = RwSignal::new(String::new());
     let parsed = Memo::new(move |_| filter.with(|f| Filter::parse(f)));
     let endpoints = RwSignal::new(EndpointsView::default());
-    let index = Memo::new(move |_| {
-        endpoints.with(|v| {
-            let mut ix = EpIndex::default();
-            for e in &v.endpoints {
-                ix.labels.insert(e.id.clone(), e.labels.clone());
-                ix.identity.insert(e.id.clone(), e.identity as u32);
-                // Flows without the pod name it by namespace and identity;
-                // pods with one identity share its labels.
-                let by_identity = format!("{}/identity:{}", e.namespace, e.identity);
-                ix.identity.entry(by_identity.clone()).or_insert(e.identity as u32);
-                ix.labels.entry(by_identity).or_insert_with(|| e.labels.clone());
-            }
-            for (id, l) in &v.pod_labels {
-                ix.labels.insert(id.clone(), l.clone());
-            }
-            ix
-        })
-    });
+    let index = Memo::new(move |_| endpoints.with(EpIndex::new));
     let view = RwSignal::new(settings::load());
     let keep = Memo::new(move |_| view.with(|v| v.keep_flows));
     let ctx = Ctx {
@@ -169,6 +144,7 @@ pub fn App() -> impl IntoView {
         store: RwSignal::new(FlowStore::new(keep.get_untracked())),
         status: RwSignal::new(Status::default()),
         connected: RwSignal::new(false),
+        socket: RwSignal::new(None),
         policies: RwSignal::new(Vec::new()),
         config: RwSignal::new(None),
         info: RwSignal::new(Info::default()),
@@ -180,6 +156,9 @@ pub fn App() -> impl IntoView {
         parsed,
         endpoints,
         index,
+        scope: RwSignal::new(None),
+        policies_etag: StoredValue::new(String::new()),
+        endpoints_etag: StoredValue::new(String::new()),
         paused: RwSignal::new(false),
         view,
     };
@@ -204,6 +183,7 @@ pub fn App() -> impl IntoView {
     });
 
     ws::connect(ctx);
+    ws::watch(ctx, keep);
     load_policies(ctx);
     set_interval(move || load_policies(ctx), 15_000);
     load_endpoints(ctx);

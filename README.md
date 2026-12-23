@@ -96,7 +96,7 @@ One filter bar is shared by the map, the traffic panel, Flows and Endpoints:
 | `port=5432`, `protocol=udp`, `verdict=dropped` | destination port, protocol, verdict |
 | `node=worker-1`, `policy=lockdown` | the node that saw the flow, the policy that allowed or denied it |
 | `from:…`, `to:…`, `!…` | only the source or destination side; exclude |
-| any other word | names, IPs, DNS names, HTTP paths |
+| any other word | names, IPs, DNS names, HTTP paths (`to-do-api` and `/search?q=x` too) |
 
 Several terms of one kind match any of them, different kinds must all match.
 Suggestions come from live data, and clicking a label anywhere adds it. The map
@@ -109,8 +109,10 @@ hides what doesn't match (switchable in the View menu).
   identity, labels, IPs, node, state, policy enforcement and live traffic.
   Sortable, with the object's YAML.
 - **Policies**: every `CiliumNetworkPolicy`, `CiliumClusterwideNetworkPolicy`
-  and `NetworkPolicy`, with rule counts, the pods each one selects right now,
-  and the YAML. *Show on map* highlights the selected pods.
+  and `NetworkPolicy`, with what it does to ingress and egress, the pods it
+  selects right now, and the YAML. Host-network pods that match the selector
+  are listed apart, because these policies don't cover them. *Show on map*
+  highlights the selected pods.
 - **Config**: the `cilium-config` ConfigMap, searchable and grouped by topic,
   with a summary of the key settings and any `CiliumNodeConfig` overrides.
 
@@ -177,12 +179,19 @@ Everything is in memory, in two places:
   them the newest flows that match the filter, and those of the node or
   connection selected on the map. Only flows of the same kind push old ones
   out, so a quiet pod's flows stay in the table however busy the rest of the
-  cluster is. How many of each is the **Keep** setting beside the table (1k to
-  50k, default 5k, remembered per browser). Reconnecting to the same server
-  carries on where it left off; a reload starts from what the server has.
+  cluster is. On a busy cluster the server sends a sample, but picks the flows
+  that match the filter or the selection from every flow, and a new filter
+  also finds the ones the server still has. What didn't fit is counted beside
+  the table (*N skipped*), as is what Hubble lost. How many of each kind are
+  kept is the **Keep** setting beside the table (1k to 50k, default 5k,
+  remembered per browser). Reconnecting to the same server carries on where it
+  left off; a reload starts from what the server has.
 - **The server** keeps the newest `--flow-history` flows in full (default
   5,000): what the flow details panel can show, and what a newly opened page
   starts with. Each takes about 3 KB, more when endpoints carry many labels.
+  In a container they get at most half of the memory limit, whatever
+  `--flow-history` says: with the 512 MiB of `deploy/wirepulse.yaml` that's
+  about 87,000 flows. Raise the limit too to keep more.
   Rows older than that still open, with what the table knows about them.
 
 Hubble keeps its own, per node: `hubble-event-buffer-capacity` (Helm
@@ -192,9 +201,12 @@ that.
 ## Access and permissions
 
 wirepulse has no login: anyone who can reach it sees your cluster's traffic.
-`kubectl port-forward` keeps it on your machine and needs no settings. Behind
-an Ingress:
+`kubectl port-forward` keeps it on your machine and needs no settings, and the
+`NetworkPolicy` in `deploy/wirepulse.yaml` lets no other pod connect. Behind an
+Ingress:
 
+- allow the Ingress controller in that `NetworkPolicy` (there's an example in
+  it);
 - list the name(s) it is served under, e.g.
   `WIREPULSE_ALLOWED_HOSTS=wirepulse.example.com` (`*.example.com` for
   subdomains). wirepulse refuses requests for other host names, so a web page
@@ -226,6 +238,7 @@ Kubernetes API ──watch/list──▶  backend (axum, tonic, kube-rs)
                                   │ policy → pod selection
                                   ▼
                        WebSocket: graph every 2 s, flows every 0.5 s
+                                  ▲ the page's filter and selection
                        REST: /api/policies /api/config /api/endpoints
                              /api/flows /api/flows/{id} /api/info
                                   ▼
@@ -235,9 +248,10 @@ Kubernetes API ──watch/list──▶  backend (axum, tonic, kube-rs)
 ```
 common/    shared types + pure logic, unit-tested once, used on both sides:
            aggregation (pod → workload → namespace), label-selector matching,
-           deterministic layouts, the filter language (filter.rs)
+           deterministic layouts, the filter language (filter.rs, flow.rs)
 backend/   hubble.rs (relay client), k8s.rs (reflectors), policy.rs,
-           endpoints.rs, config.rs, flows.rs (rates), state.rs, api.rs, demo.rs
+           endpoints.rs, config.rs, flows.rs (rates), feed.rs (what each
+           page gets), state.rs, api.rs, demo.rs
            proto/ = vendored Cilium v1.19.0 Hubble protos (compiled with
            protox, so no protoc needed)
 frontend/  Leptos app; store.rs keeps the flows, scene.rs is the canvas
@@ -252,7 +266,8 @@ Design notes:
   arrive, and a new pod only moves its own namespace. Rows adapt to the
   screen's aspect ratio.
 - **Rates, not logs.** Each connection keeps a smoothed flows/s and drops/s
-  rate. Reply flows are skipped so every connection is drawn once. Idle
+  rate. Reply flows are skipped so every connection is drawn once; where Hubble
+  can't tell (every drop), TCP flags and ports decide. Idle
   connections fade after 5 minutes; connections to deleted pods after 30 s.
 - **Details on demand.** The live stream carries a compact row per flow; the
   full records stay on the server (`/api/flows/{id}`).
@@ -262,8 +277,10 @@ Design notes:
 - **3D without WebGL.** The 3D view projects the same layout through an orbit
   camera onto the 2D canvas, so it shares selection, filters and icons with
   the flat map.
-- **Busy clusters.** The backend counts every flow but sends at most 400 per
-  half-second to the UI. The canvas drops to ~25 fps above 1,500 connections
+- **Busy clusters.** The backend counts every flow but sends each page a
+  sample: per half-second the newest 400, and up to 400 more that match its
+  filter and 400 in its selection. Policies and endpoints are only downloaded
+  when they changed (ETags). The canvas drops to ~25 fps above 1,500 connections
   and stops animating above 3,000.
 
 ## Development

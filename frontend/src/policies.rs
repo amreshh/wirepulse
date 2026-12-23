@@ -1,26 +1,17 @@
 //! Deployed policies: list, details, YAML, and "show on map".
 
-use crate::app::{load_policies, use_ctx, Tab};
-use crate::util::{namespace_of, short_name};
+use crate::app::{load_policies, use_ctx, Ctx, Tab};
+use crate::util::{get_yaml, namespace_of, short_name};
 use crate::yaml::Yaml;
-use common::{PolicyInfo, PolicyKind};
+use common::{Direction, PolicyInfo, PolicyKind};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 
-fn rules_summary(p: &PolicyInfo) -> String {
-    let mut parts = Vec::new();
-    let mut add = |n: u32, what: &str| {
-        if n > 0 {
-            parts.push(format!("{n} {what}"));
-        }
-    };
-    add(p.ingress_rules, "ingress");
-    add(p.egress_rules, "egress");
-    add(p.ingress_deny_rules, "ingress deny");
-    add(p.egress_deny_rules, "egress deny");
+/// What the policy does, e.g. `ingress: nothing allowed · egress: 1 allow`.
+fn rules_summary(ingress: Direction, egress: Direction) -> String {
+    let parts: Vec<String> = [ingress.describe("ingress"), egress.describe("egress")].into_iter().flatten().collect();
     if parts.is_empty() {
-        // An empty rule list with a selector means "deny everything" for
-        // NetworkPolicy and enables default-deny for Cilium policies.
-        "no allow rules (default deny)".into()
+        "no rules".into()
     } else {
         parts.join(" · ")
     }
@@ -48,6 +39,12 @@ pub fn PoliciesTab() -> impl IntoView {
                 .cloned()
                 .collect::<Vec<_>>()
         })
+    });
+
+    // A memo, so the details are only built again when this policy changes.
+    let opened = Memo::new(move |_| {
+        let key = open.get()?;
+        ctx.policies.with(|ps| ps.iter().find(|p| p.key() == key).cloned())
     });
 
     let kind_btn = move |k: Option<PolicyKind>, label: &'static str| {
@@ -109,7 +106,7 @@ pub fn PoliciesTab() -> impl IntoView {
                                         </div>
                                         <code class="sel">{p.selector.clone()}</code>
                                         <div class="card-foot">
-                                            <span>{rules_summary(&p)}</span>
+                                            <span>{rules_summary(p.ingress, p.egress)}</span>
                                             <span class="muted">{format!("selects {} pods", p.selected.len())}</span>
                                         </div>
                                     </div>
@@ -120,11 +117,7 @@ pub fn PoliciesTab() -> impl IntoView {
                     }}
                 </div>
                 <div class="detail">
-                    {move || {
-                        let key = open.get()?;
-                        let p = ctx.policies.with(|ps| ps.iter().find(|p| p.key() == key).cloned())?;
-                        Some(view! { <PolicyDetail p=p on_close=move || open.set(None) /> })
-                    }}
+                    {move || opened.get().map(|p| view! { <PolicyDetail p=p on_close=move || open.set(None) /> })}
                 </div>
             </div>
         </div>
@@ -136,6 +129,14 @@ fn PolicyDetail(p: PolicyInfo, on_close: impl Fn() + Send + Sync + 'static) -> i
     let ctx = use_ctx();
     let key = p.key();
     let selected = p.selected.clone();
+    let host_network = p.host_network.clone();
+    let yaml = RwSignal::new(None::<String>);
+    let path = format!("/api/policies/{key}");
+    spawn_local(async move {
+        let text = get_yaml(&path).await;
+        // The panel may be gone by now.
+        let _ = yaml.try_set(Some(text));
+    });
     view! {
         <div class="detail-head">
             <button class="btn back" on:click=move |_| on_close()>
@@ -163,7 +164,7 @@ fn PolicyDetail(p: PolicyInfo, on_close: impl Fn() + Send + Sync + 'static) -> i
             <span>"selector"</span>
             <b class="mono">{p.selector.clone()}</b>
             <span>"rules"</span>
-            <b>{rules_summary(&p)}</b>
+            <b>{rules_summary(p.ingress, p.egress)}</b>
             <span>"status"</span>
             <b>
                 {match p.valid {
@@ -173,6 +174,9 @@ fn PolicyDetail(p: PolicyInfo, on_close: impl Fn() + Send + Sync + 'static) -> i
                 }}
             </b>
         </div>
+        <p class="muted small">
+            "Policies add up: another one that selects the same pods can allow what this one doesn't."
+        </p>
         <h4>{format!("Selected pods ({})", selected.len())}</h4>
         {if selected.is_empty() {
             view! {
@@ -182,21 +186,49 @@ fn PolicyDetail(p: PolicyInfo, on_close: impl Fn() + Send + Sync + 'static) -> i
             }
                 .into_any()
         } else {
-            view! {
-                <ul class="pods">
-                    {selected
-                        .into_iter()
-                        .map(|id| {
-                            let ns = namespace_of(&id).to_string();
-                            let name = short_name(&id).to_string();
-                            view! { <li on:click=move |_| ctx.show_on_map(&id)>{name} <small>{ns}</small></li> }
-                        })
-                        .collect_view()}
-                </ul>
-            }
-                .into_any()
+            view! { <ul class="pods">{pod_items(ctx, selected)}</ul> }.into_any()
         }}
+        {(!host_network.is_empty())
+            .then(|| {
+                view! {
+                    <h4>{format!("Not covered: host network ({})", host_network.len())}</h4>
+                    <p class="muted small">
+                        "The selector matches these pods, but they use their node's network, where only host policies (nodeSelector) apply."
+                    </p>
+                    <ul class="pods">{pod_items(ctx, host_network)}</ul>
+                }
+            })}
         <h4>"YAML"</h4>
-        <Yaml text=p.yaml />
+        {move || match yaml.get() {
+            Some(text) => view! { <Yaml text=text /> }.into_any(),
+            None => view! { <pre class="yaml">"Loading…"</pre> }.into_any(),
+        }}
+    }
+}
+
+fn pod_items(ctx: Ctx, ids: Vec<String>) -> impl IntoView {
+    ids.into_iter()
+        .map(|id| {
+            let ns = namespace_of(&id).to_string();
+            let name = short_name(&id).to_string();
+            view! { <li on:click=move |_| ctx.show_on_map(&id)>{name} <small>{ns}</small></li> }
+        })
+        .collect_view()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summaries_say_what_is_blocked() {
+        let isolates = Direction { isolates: true, ..Default::default() };
+        let none = Direction::default();
+        assert_eq!(rules_summary(isolates, none), "ingress: nothing allowed");
+        assert_eq!(
+            rules_summary(isolates, Direction { allow: 2, ..isolates }),
+            "ingress: nothing allowed · egress: 2 allow"
+        );
+        assert_eq!(rules_summary(none, none), "no rules");
     }
 }

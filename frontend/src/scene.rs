@@ -53,11 +53,89 @@ pub struct SceneInput {
     pub fit: u32,
 }
 
-#[derive(Clone, Copy)]
+/// The part of the flat map on screen: the world point in the middle, and
+/// screen pixels per world unit. `size` is the canvas's, in CSS pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct View {
     x: f64,
     y: f64,
     scale: f64,
+}
+
+type Size = (f64, f64);
+
+impl View {
+    fn to_world(self, (w, h): Size, sx: f64, sy: f64) -> (f64, f64) {
+        ((sx - w / 2.0) / self.scale + self.x, (sy - h / 2.0) / self.scale + self.y)
+    }
+
+    fn to_screen(self, (w, h): Size, x: f64, y: f64) -> (f64, f64) {
+        ((x - self.x) * self.scale + w / 2.0, (y - self.y) * self.scale + h / 2.0)
+    }
+
+    /// Shows all of `bounds` (x0, y0, x1, y1). `None` without a canvas or a layout.
+    fn fit((w, h): Size, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> Option<Self> {
+        if w <= 0.0 || x1 <= x0 {
+            return None;
+        }
+        // Room for labels under the outermost nodes and the overlays at the bottom.
+        let (pad_x, pad_top, pad_bottom) = (40.0, 24.0, 56.0);
+        let scale = ((w - pad_x) / (x1 - x0)).min((h - pad_top - pad_bottom) / (y1 - y0)).clamp(0.03, 2.5);
+        Some(Self { x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0 + (pad_bottom - pad_top) / 2.0 / scale, scale })
+    }
+
+    /// Zooms so that what's at (sx, sy) stays there.
+    fn zoomed_at(self, size: Size, sx: f64, sy: f64, factor: f64) -> Self {
+        let (wx, wy) = self.to_world(size, sx, sy);
+        let scale = (self.scale * factor).clamp(0.02, 8.0);
+        Self { x: wx - (sx - size.0 / 2.0) / scale, y: wy - (sy - size.1 / 2.0) / scale, scale }
+    }
+
+    /// Moves only if (x, y) is off screen or under the details panel, which
+    /// is a right-hand sidebar on wide screens and a bottom sheet on phones.
+    fn revealing(self, size: Size, x: f64, y: f64) -> Self {
+        let (w, h) = size;
+        let (sx, sy) = self.to_screen(size, x, y);
+        if w <= 760.0 {
+            if sy > h * 0.42 || sy < 0.0 || sx < 0.0 || sx > w {
+                return Self { x, y: y + h * 0.22 / self.scale, ..self };
+            }
+        } else if sx > w - 370.0 || sx < 0.0 || sy < 0.0 || sy > h {
+            return Self { x: x + 180.0 / self.scale, y, ..self };
+        }
+        self
+    }
+}
+
+/// The node at world point (x, y), or within `slop` of it: the closest one.
+fn node_at(layout: &Layout, x: f64, y: f64, slop: f64) -> Option<&String> {
+    let distance = |p: &Placed| (p.x - x).hypot(p.y - y);
+    layout
+        .nodes
+        .iter()
+        .filter(|(_, p)| p.contains(x, y, slop))
+        .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
+        .map(|(id, _)| id)
+}
+
+/// `node` and everything it's connected to.
+fn neighbours<'a>(edges: &'a [AggEdge], node: &'a str) -> HashSet<&'a str> {
+    let mut f = HashSet::from([node]);
+    for e in edges {
+        if e.source == node {
+            f.insert(&e.target);
+        } else if e.target == node {
+            f.insert(&e.source);
+        }
+    }
+    f
+}
+
+/// Whether "Hide idle" and "Drops only" leave a connection on the map.
+fn edge_shown(e: &AggEdge, hide_idle: bool, dropped_only: bool) -> bool {
+    let active = e.flows_per_sec + e.drops_per_sec > 0.0;
+    let dropping = e.drops_per_sec > 0.0 || (e.total_drops > 0 && e.idle_secs < 60);
+    (active || !hide_idle) && (dropping || !dropped_only)
 }
 
 pub struct Scene {
@@ -204,9 +282,8 @@ impl Scene {
 
     // ---- coordinates -------------------------------------------------------
 
-    fn to_world(&self, sx: f64, sy: f64) -> (f64, f64) {
-        let (w, h, _) = self.size;
-        ((sx - w / 2.0) / self.view.scale + self.view.x, (sy - h / 2.0) / self.view.scale + self.view.y)
+    fn css_size(&self) -> Size {
+        (self.size.0, self.size.1)
     }
 
     fn fit(&mut self) {
@@ -214,20 +291,13 @@ impl Scene {
             self.fit3d();
             return;
         }
-        let (w, h, _) = self.size;
-        let (x0, y0, x1, y1) = self.layout.bounds;
-        if w <= 0.0 || x1 <= x0 {
-            return;
+        if let Some(view) = View::fit(self.css_size(), self.layout.bounds) {
+            self.view = view;
+            self.needs_fit = false;
         }
-        // Room for labels under the outermost nodes and the overlays at the bottom.
-        let (pad_x, pad_top, pad_bottom) = (40.0, 24.0, 56.0);
-        let scale = ((w - pad_x) / (x1 - x0)).min((h - pad_top - pad_bottom) / (y1 - y0)).clamp(0.03, 2.5);
-        self.view = View { x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0 + (pad_bottom - pad_top) / 2.0 / scale, scale };
-        self.needs_fit = false;
     }
 
-    /// The details panel is a right-hand sidebar on wide screens and a bottom
-    /// sheet on phones; pan so the selected node is not underneath it.
+    /// Pans so the selected node is not underneath the details panel.
     fn reveal_selected(&mut self) {
         if self.input.three_d {
             self.reveal3d();
@@ -235,45 +305,19 @@ impl Scene {
         }
         let Some(id) = self.reveal.take() else { return };
         let Some(p) = self.layout.nodes.get(&id).copied() else { return };
-        let (w, h, _) = self.size;
-        let s = self.view.scale;
-        let sx = (p.x - self.view.x) * s + w / 2.0;
-        let sy = (p.y - self.view.y) * s + h / 2.0;
-        if w <= 760.0 {
-            if sy > h * 0.42 || sy < 0.0 || sx < 0.0 || sx > w {
-                self.view.x = p.x;
-                self.view.y = p.y + h * 0.22 / s;
-            }
-        } else if sx > w - 370.0 || sx < 0.0 || sy < 0.0 || sy > h {
-            self.view.x = p.x + 180.0 / s;
-            self.view.y = p.y;
-        }
+        self.view = self.view.revealing(self.css_size(), p.x, p.y);
     }
 
     fn zoom_at(&mut self, sx: f64, sy: f64, factor: f64) {
-        let (wx, wy) = self.to_world(sx, sy);
-        let (w, h, _) = self.size;
-        self.view.scale = (self.view.scale * factor).clamp(0.02, 8.0);
-        self.view.x = wx - (sx - w / 2.0) / self.view.scale;
-        self.view.y = wy - (sy - h / 2.0) / self.view.scale;
+        self.view = self.view.zoomed_at(self.css_size(), sx, sy, factor);
     }
 
     fn hit(&self, sx: f64, sy: f64) -> Option<String> {
         if self.input.three_d {
             return self.hit3d(sx, sy);
         }
-        let (wx, wy) = self.to_world(sx, sy);
-        let slop = 4.0 / self.view.scale;
-        self.layout
-            .nodes
-            .iter()
-            .filter(|(_, p)| p.contains(wx, wy, slop))
-            .min_by(|a, b| {
-                let da = (a.1.x - wx).hypot(a.1.y - wy);
-                let db = (b.1.x - wx).hypot(b.1.y - wy);
-                da.total_cmp(&db)
-            })
-            .map(|(id, _)| id.clone())
+        let (x, y) = self.view.to_world(self.css_size(), sx, sy);
+        node_at(&self.layout, x, y, 4.0 / self.view.scale).cloned()
     }
 
     // ---- input -------------------------------------------------------------
@@ -491,18 +535,7 @@ impl Scene {
     /// Selected node plus its neighbours, when something is selected.
     fn focus_set(&self) -> Option<HashSet<&str>> {
         let sel = self.input.selected.as_deref()?;
-        if !self.nodes.contains_key(sel) {
-            return None;
-        }
-        let mut f: HashSet<&str> = HashSet::from([sel]);
-        for e in &self.input.agg.edges {
-            if e.source == sel {
-                f.insert(&e.target);
-            } else if e.target == sel {
-                f.insert(&e.source);
-            }
-        }
-        Some(f)
+        self.nodes.contains_key(sel).then(|| neighbours(&self.input.agg.edges, sel))
     }
 
     fn draw_groups(&self, s: f64) {
@@ -550,14 +583,7 @@ impl Scene {
     }
 
     fn edge_visible(&self, e: &AggEdge) -> bool {
-        let active = e.flows_per_sec + e.drops_per_sec > 0.0;
-        if self.input.hide_idle && !active {
-            return false;
-        }
-        if self.input.dropped_only && !(e.drops_per_sec > 0.0 || (e.total_drops > 0 && e.idle_secs < 60)) {
-            return false;
-        }
-        true
+        edge_shown(e, self.input.hide_idle, self.input.dropped_only)
     }
 
     fn draw_edges(&self, s: f64, t: f64, focus: &Option<HashSet<&str>>) {
@@ -1112,4 +1138,139 @@ pub fn attach(scene: Rc<RefCell<Scene>>) {
     if let Some(cb) = slot2.borrow().as_ref() {
         let _ = window().request_animation_frame(cb.as_ref().unchecked_ref());
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: Size = (1000.0, 600.0);
+
+    fn placed(x: f64, y: f64, w: f64, h: f64, card: bool) -> Placed {
+        Placed { x, y, w, h, card }
+    }
+
+    fn edge(source: &str, target: &str) -> AggEdge {
+        AggEdge { source: source.into(), target: target.into(), ..Default::default() }
+    }
+
+    fn close(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6
+    }
+
+    #[test]
+    fn screen_and_world() {
+        let v = View { x: 50.0, y: -20.0, scale: 2.0 };
+        assert!(close(v.to_world(SIZE, 500.0, 300.0), (50.0, -20.0)), "the middle");
+        let (sx, sy) = v.to_screen(SIZE, 123.0, 45.0);
+        assert!(close(v.to_world(SIZE, sx, sy), (123.0, 45.0)));
+    }
+
+    #[test]
+    fn zooming_keeps_what_is_under_the_pointer() {
+        let v = View { x: 10.0, y: 20.0, scale: 1.0 };
+        let z = v.zoomed_at(SIZE, 200.0, 100.0, 3.0);
+        assert_eq!(z.scale, 3.0);
+        assert!(close(v.to_world(SIZE, 200.0, 100.0), z.to_world(SIZE, 200.0, 100.0)));
+        assert_eq!(v.zoomed_at(SIZE, 0.0, 0.0, 1e9).scale, 8.0);
+        assert_eq!(v.zoomed_at(SIZE, 0.0, 0.0, 1e-9).scale, 0.02);
+    }
+
+    #[test]
+    fn fitting_shows_all_of_it() {
+        let v = View::fit(SIZE, (-400.0, -300.0, 900.0, 500.0)).unwrap();
+        for (x, y) in [(-400.0, -300.0), (900.0, 500.0)] {
+            let (sx, sy) = v.to_screen(SIZE, x, y);
+            assert!((0.0..=SIZE.0).contains(&sx) && (0.0..=SIZE.1).contains(&sy), "{sx} {sy}");
+        }
+        assert_eq!(View::fit(SIZE, (0.0, 0.0, 10.0, 10.0)).unwrap().scale, 2.5, "not blown up");
+        assert!(View::fit((0.0, 0.0), (0.0, 0.0, 10.0, 10.0)).is_none(), "hidden");
+        assert!(View::fit(SIZE, (0.0, 0.0, 0.0, 0.0)).is_none(), "empty");
+    }
+
+    #[test]
+    fn a_selected_node_comes_out_from_under_the_panel() {
+        let v = View { x: 0.0, y: 0.0, scale: 1.0 };
+        assert_eq!(v.revealing(SIZE, 0.0, 0.0), v, "in plain view");
+        // Under the sidebar, and off screen.
+        for (x, y) in [(300.0, 0.0), (-900.0, 0.0), (0.0, 900.0)] {
+            let r = v.revealing(SIZE, x, y);
+            assert!(close(r.to_screen(SIZE, x, y), (320.0, 300.0)), "{x} {y}");
+        }
+        // On a phone the panel covers the lower half.
+        let phone = (400.0, 800.0);
+        assert_eq!(v.revealing(phone, 0.0, -100.0), v);
+        let (_, sy) = v.revealing(phone, 0.0, 100.0).to_screen(phone, 0.0, 100.0);
+        assert!(sy < 800.0 * 0.42, "{sy}");
+    }
+
+    #[test]
+    fn the_closest_node_is_hit() {
+        let mut layout = Layout::default();
+        layout.nodes.insert("a".into(), placed(0.0, 0.0, 20.0, 20.0, false));
+        layout.nodes.insert("b".into(), placed(21.0, 0.0, 20.0, 20.0, false));
+        layout.nodes.insert("card".into(), placed(200.0, 0.0, 100.0, 40.0, true));
+        let at = |x, y| node_at(&layout, x, y, 4.0).map(String::as_str);
+        assert_eq!(at(1.0, 1.0), Some("a"));
+        assert_eq!(at(12.0, 0.0), Some("b"), "within reach of both");
+        assert_eq!(at(-13.0, 0.0), Some("a"), "just outside");
+        assert_eq!(at(-15.0, 0.0), None);
+        assert_eq!(at(245.0, 15.0), Some("card"), "in its corner");
+    }
+
+    #[test]
+    fn a_selection_lights_up_its_neighbours() {
+        let edges = [edge("a", "b"), edge("c", "a"), edge("b", "c")];
+        assert_eq!(neighbours(&edges, "a"), HashSet::from(["a", "b", "c"]));
+        assert_eq!(neighbours(&edges[..1], "b"), HashSet::from(["a", "b"]));
+        assert_eq!(neighbours(&edges, "x"), HashSet::from(["x"]));
+    }
+
+    #[test]
+    fn hidden_connections() {
+        let idle = edge("a", "b");
+        let busy = AggEdge { flows_per_sec: 1.0, ..edge("a", "b") };
+        let dropped = AggEdge { total_drops: 1, idle_secs: 59, ..edge("a", "b") };
+        let long_ago = AggEdge { idle_secs: 60, ..dropped.clone() };
+        let shown = |hide_idle, dropped_only| {
+            [&idle, &busy, &dropped, &long_ago].map(|e| edge_shown(e, hide_idle, dropped_only))
+        };
+        assert_eq!(shown(false, false), [true; 4]);
+        assert_eq!(shown(true, false), [false, true, false, false]);
+        assert_eq!(shown(false, true), [false, false, true, false]);
+    }
+
+    #[test]
+    fn edges_end_at_the_nodes_and_point_into_them() {
+        let (a, b) = (placed(0.0, 0.0, 20.0, 20.0, false), placed(300.0, 40.0, 100.0, 40.0, true));
+        for style in [EdgeStyle::Curved, EdgeStyle::Straight, EdgeStyle::Orthogonal] {
+            for (from, to) in [(&a, &b), (&b, &a)] {
+                let g = EdgeGeo::new(from, to, 1.0, style, 0.0, false).unwrap();
+                let first = g.points[0];
+                assert!(!from.contains(first.0, first.1, 0.0) && from.contains(first.0, first.1, 5.0), "{style:?}");
+                assert!(!to.contains(g.end.0, g.end.1, 0.0) && to.contains(g.end.0, g.end.1, 5.0), "{style:?}");
+                assert!((g.dir.0.hypot(g.dir.1) - 1.0).abs() < 1e-9, "{style:?}");
+                // A step further along is inside the node.
+                assert!(to.contains(g.end.0 + g.dir.0 * 4.0, g.end.1 + g.dir.1 * 4.0, 0.0), "{style:?}");
+            }
+        }
+        assert!(EdgeGeo::new(&a, &a, 1.0, EdgeStyle::Curved, 0.0, false).is_none(), "nowhere to go");
+    }
+
+    #[test]
+    fn a_blocked_edge_goes_over_the_top() {
+        let (a, b) = (placed(0.0, 0.0, 20.0, 20.0, false), placed(300.0, 0.0, 20.0, 20.0, false));
+        let g = EdgeGeo::new(&a, &b, 1.0, EdgeStyle::Orthogonal, 0.0, true).unwrap();
+        assert!(g.points[1].1 < -10.0 && g.points[1].1 == g.points[2].1);
+        assert_eq!(g.dir, (0.0, 1.0));
+    }
+
+    #[test]
+    fn lanes_and_labels() {
+        assert_eq!(lane("a", "b"), lane("a", "b"));
+        let lanes: BTreeSet<i32> = (0..100).map(|i| lane("a", &i.to_string()) as i32).collect();
+        assert_eq!(lanes, (-3..=3).collect(), "all of them are used");
+        assert_eq!(truncate("short", 5), "short");
+        assert_eq!(truncate("längere", 5), "läng…");
+    }
 }

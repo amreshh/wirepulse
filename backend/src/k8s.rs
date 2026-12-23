@@ -1,13 +1,15 @@
 //! Live inventory of namespaces and pods, kept in memory by kube-rs reflectors.
 
-use crate::state::{AppState, Inventory};
+use crate::state::{AppState, Inventory, Source};
 use common::{Node, NodeKind};
 use futures::{Stream, StreamExt};
 use k8s_openapi::api::core::v1::{Namespace, Pod, PodSpec, PodStatus};
+use kube::api::ListParams;
 use kube::runtime::{reflector, watcher, WatchStreamExt};
 use kube::{Api, Client, Resource, ResourceExt};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -16,32 +18,35 @@ use tracing::{info, warn};
 /// `pod_node`), so the API server can leave them out.
 const UNFINISHED_PODS: &str = "status.phase!=Succeeded,status.phase!=Failed";
 
+/// How long a watch that failed has to go without another error before it's
+/// worth checking whether it works again. It retries at most 30 s apart.
+const QUIET: Duration = Duration::from_secs(90);
+
 pub async fn run_inventory(client: Client, state: Arc<AppState>) {
     let (pods, pods_w) = reflector::store::<Pod>();
     let (nss, nss_w) = reflector::store::<Namespace>();
 
-    let pod_stream = watcher(Api::<Pod>::all(client.clone()), watcher::Config::default().fields(UNFINISHED_PODS))
+    let (pod_api, ns_api) = (Api::<Pod>::all(client.clone()), Api::<Namespace>::all(client));
+    let pod_stream = watcher(pod_api.clone(), watcher::Config::default().fields(UNFINISHED_PODS))
         .default_backoff()
         .modify(slim_pod)
-        .reflect(pods_w)
-        .applied_objects();
-    let ns_stream = watcher(Api::<Namespace>::all(client), watcher::Config::default())
+        .reflect(pods_w);
+    let ns_stream = watcher(ns_api.clone(), watcher::Config::default())
         .default_backoff()
         .modify(|ns| {
             ns.metadata.managed_fields = None;
             ns.metadata.annotations = None;
         })
-        .reflect(nss_w)
-        .applied_objects();
-    tokio::spawn(drain(pod_stream, "pods", state.clone()));
-    tokio::spawn(drain(ns_stream, "namespaces", state.clone()));
+        .reflect(nss_w);
+    tokio::spawn(drain(pod_stream, Source::Pods, QUIET, move || can_list(pod_api.clone()), state.clone()));
+    tokio::spawn(drain(ns_stream, Source::Namespaces, QUIET, move || can_list(ns_api.clone()), state.clone()));
 
     if pods.wait_until_ready().await.is_err() || nss.wait_until_ready().await.is_err() {
         warn!("kubernetes watchers stopped before becoming ready");
         return;
     }
     info!(pods = pods.state().len(), "kubernetes inventory ready");
-    state.update_status(|s| s.k8s_connected = true);
+    state.update_health(|h| h.k8s_ready = true);
 
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
@@ -51,27 +56,64 @@ pub async fn run_inventory(client: Client, state: Arc<AppState>) {
     }
 }
 
-async fn drain<K: Debug, S>(stream: S, what: &'static str, state: Arc<AppState>)
+async fn can_list<K>(api: Api<K>) -> bool
 where
-    S: Stream<Item = Result<K, watcher::Error>>,
+    K: Clone + Debug + serde::de::DeserializeOwned,
+{
+    let list = tokio::time::timeout(Duration::from_secs(10), api.list(&ListParams::default().limit(1))).await;
+    matches!(list, Ok(Ok(_)))
+}
+
+/// Runs a watch, and keeps `Status` up to date on whether it works.
+///
+/// After an error, the next event shows that it does again. But a watch that
+/// only lost its connection carries on where it was, without an event until
+/// something changes, which for namespaces can take days. So once no error
+/// has followed for `quiet`, `works` asks the API server.
+async fn drain<K, S, F>(stream: S, source: Source, quiet: Duration, works: impl Fn() -> F, state: Arc<AppState>)
+where
+    S: Stream<Item = Result<watcher::Event<K>, watcher::Error>>,
+    F: Future<Output = bool>,
 {
     let mut stream = std::pin::pin!(stream);
-    while let Some(item) = stream.next().await {
+    let mut failing = false;
+    loop {
+        let item = if failing {
+            match tokio::time::timeout(quiet, stream.next()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    if works().await {
+                        failing = false;
+                        state.update_health(|h| h.fixed(source));
+                    }
+                    continue;
+                }
+            }
+        } else {
+            stream.next().await
+        };
         match item {
-            Ok(_) => state.update_status(|s| s.k8s_connected = true),
-            Err(e) => {
-                warn!(error = %e, what, "kubernetes watch error");
-                state.update_status(|s| {
-                    s.k8s_connected = false;
-                    s.message = format!("watching {what}: {e}");
-                });
+            None => return,
+            // Only says that it's about to list everything again.
+            Some(Ok(watcher::Event::Init)) => {}
+            Some(Ok(_)) => {
+                if failing {
+                    failing = false;
+                    state.update_health(|h| h.fixed(source));
+                }
+            }
+            Some(Err(e)) => {
+                warn!(error = %e, ?source, "kubernetes watch error");
+                failing = true;
+                let what = if source == Source::Pods { "pods" } else { "namespaces" };
+                state.update_health(|h| h.problem(source, format!("watching {what}: {e}")));
             }
         }
     }
 }
 
 /// Keeps only what the inventory reads: labels, owners, node, service
-/// account, phase and IP. Every pod in the cluster is held in memory, and the
+/// account, host network, phase and IP. Every pod in the cluster is held in memory, and the
 /// rest (managedFields, annotations, container specs and statuses) is most of
 /// a pod's size.
 fn slim_pod(p: &mut Pod) {
@@ -80,6 +122,7 @@ fn slim_pod(p: &mut Pod) {
     p.spec = p.spec.take().map(|s| PodSpec {
         node_name: s.node_name,
         service_account_name: s.service_account_name,
+        host_network: s.host_network,
         ..PodSpec::default()
     });
     p.status = p.status.take().map(|s| PodStatus { phase: s.phase, pod_ip: s.pod_ip, ..PodStatus::default() });
@@ -92,6 +135,9 @@ pub fn build_inventory(pods: &[Arc<Pod>], namespaces: &[Arc<Namespace>]) -> Inve
     for p in pods {
         let Some(node) = pod_node(p) else { continue };
         inv.labels.insert(node.id.clone(), policy_labels(p, ns_labels.get(&node.namespace)));
+        if p.spec.as_ref().and_then(|s| s.host_network) == Some(true) {
+            inv.host_network.insert(node.id.clone());
+        }
         inv.nodes.push(node);
     }
     inv.nodes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -204,6 +250,51 @@ mod tests {
         assert_eq!(l["io.cilium.k8s.policy.serviceaccount"], "default");
     }
 
+    fn watch_error() -> Result<watcher::Event<Pod>, watcher::Error> {
+        Err(watcher::Error::NoResourceVersion)
+    }
+
+    #[tokio::test]
+    async fn an_event_ends_a_watch_error() {
+        let s = AppState::new(false, 10);
+        s.update_health(|h| h.k8s_ready = true);
+        let status = || s.status.read().unwrap().clone();
+        let run = |events: Vec<Result<watcher::Event<Pod>, watcher::Error>>| {
+            drain(futures::stream::iter(events), Source::Pods, QUIET, || async { false }, s.clone())
+        };
+        run(vec![watch_error()]).await;
+        assert!(!status().k8s_connected);
+        assert!(status().message.starts_with("watching pods: "), "{}", status().message);
+        run(vec![watch_error(), Ok(watcher::Event::Init)]).await;
+        assert!(!status().k8s_connected, "trying again isn't working again");
+        run(vec![watch_error(), Ok(watcher::Event::Init), Ok(watcher::Event::InitDone)]).await;
+        assert_eq!((status().k8s_connected, status().message.as_str()), (true, ""));
+    }
+
+    #[tokio::test]
+    async fn a_quiet_watch_recovers_when_the_api_server_answers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let s = AppState::new(false, 10);
+        s.update_health(|h| h.k8s_ready = true);
+        // An error, then nothing: no namespace changes.
+        let events = futures::stream::iter([watch_error()]).chain(futures::stream::pending());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let works = {
+            let asked = asked.clone();
+            // The API server is still away the first time.
+            move || std::future::ready(asked.fetch_add(1, Ordering::Relaxed) > 0)
+        };
+        let task = tokio::spawn(drain(events, Source::Namespaces, Duration::from_millis(5), works, s.clone()));
+        let recovered = async {
+            while asked.load(Ordering::Relaxed) < 2 || !s.status.read().unwrap().k8s_connected {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), recovered).await.expect("recovers");
+        assert_eq!(s.status.read().unwrap().message, "");
+        task.abort();
+    }
+
     #[test]
     fn slimmed_pods_give_the_same_inventory() {
         use k8s_openapi::api::core::v1::{Container, PodCondition};
@@ -214,6 +305,7 @@ mod tests {
         p.spec = Some(PodSpec {
             node_name: Some("worker-1".into()),
             service_account_name: Some("api".into()),
+            host_network: Some(true),
             containers: vec![Container { name: "api".into(), ..Default::default() }],
             ..Default::default()
         });
@@ -228,6 +320,8 @@ mod tests {
         let after = build_inventory(&[Arc::new(p.clone())], &[]);
         assert_eq!(before.nodes, after.nodes);
         assert_eq!(before.labels, after.labels);
+        assert_eq!(before.host_network, after.host_network);
+        assert!(after.host_network.contains("shop/api-5d8f-abcde"));
         assert_eq!((after.nodes[0].node_name.as_str(), after.nodes[0].ip.as_str()), ("worker-1", "10.0.1.5"));
         assert!(p.metadata.annotations.is_none() && p.metadata.managed_fields.is_none());
         assert!(p.spec.unwrap().containers.is_empty());

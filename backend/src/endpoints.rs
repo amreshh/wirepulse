@@ -5,7 +5,8 @@
 //! changes the API server sends, so a big cluster's endpoints aren't all sent
 //! again every few seconds. The view is rebuilt from that cache.
 
-use crate::state::{AppState, Inventory};
+use crate::state::{AppState, Inventory, JsonBody};
+use common::flow::EpIndex;
 use common::{is_unresolved, EndpointDetail, EndpointInfo, EndpointsView};
 use futures::{FutureExt, StreamExt};
 use kube::api::{ApiResource, DynamicObject, GroupVersionKind, ListParams, TypeMeta};
@@ -193,7 +194,8 @@ pub fn store(state: &AppState, source: &str, parsed: Vec<(EndpointInfo, Endpoint
     }
     let view = build_view(source, endpoints, &state.inventory.read().unwrap());
     *state.endpoint_index.write().unwrap() = EndpointIndex::new(&view.endpoints);
-    *state.endpoints.write().unwrap() = view;
+    *state.label_index.write().unwrap() = Arc::new(EpIndex::new(&view));
+    *state.endpoints.write().unwrap() = JsonBody::new(&view);
     *state.endpoint_objects.write().unwrap() = objects;
 }
 

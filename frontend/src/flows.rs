@@ -1,7 +1,7 @@
 //! Flows: filters, a configurable table and a flow details panel. Used by the
 //! Flows tab and by the traffic panel under the map.
 
-use crate::app::{use_ctx, Ctx, EpIndex};
+use crate::app::{use_ctx, Ctx};
 use crate::filter_bar::FilterBar;
 use crate::icons;
 use crate::settings::Col;
@@ -9,11 +9,11 @@ use crate::store::{Flow, FlowStore, KEEP_CHOICES};
 use crate::util::{fmt_count, fmt_thousands, fmt_time, get_json, namespace_of, short_name};
 use crate::widgets::{grip, Dropdown, SidePanel};
 use common::aggregate::kind_of_workload;
-use common::filter::{EndpointRef, Filter, FlowRef};
+use common::flow::EpIndex;
 use common::{is_unresolved, node_of, EndpointDetail, FlowDetail, FlowEvent, Verdict, ROLE_NODE};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,64 +49,6 @@ impl FlowFilters {
     }
 }
 
-/// Narrows flows to part of the map: a selected node's pods, or one
-/// connection (`ids` -> `peer`, either direction).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Scope {
-    /// Which node, connection or policy this is. The same key with other
-    /// pods means the map changed, not the selection.
-    pub key: String,
-    pub label: String,
-    pub ids: HashSet<String>,
-    pub peer: Option<(String, HashSet<String>)>,
-}
-
-impl Scope {
-    pub fn contains(&self, f: &FlowEvent) -> bool {
-        match &self.peer {
-            Some((_, peer)) => {
-                (self.ids.contains(&f.source) && peer.contains(&f.destination))
-                    || (peer.contains(&f.source) && self.ids.contains(&f.destination))
-            }
-            None => self.ids.contains(&f.source) || self.ids.contains(&f.destination),
-        }
-    }
-}
-
-/// Evaluates the global filter against one flow.
-pub fn flow_matches(filter: &Filter, ix: &EpIndex, f: &FlowEvent) -> bool {
-    if filter.is_empty() {
-        return true;
-    }
-    let (src_l, dst_l) = (ix.labels_for(&f.source), ix.labels_for(&f.destination));
-    let r = FlowRef {
-        src: EndpointRef {
-            id: &f.source,
-            workload: &f.src_workload,
-            ip: &f.src_ip,
-            identity: f.src_identity,
-            labels: &src_l,
-            dns: "",
-        },
-        dst: EndpointRef {
-            id: &f.destination,
-            workload: &f.dst_workload,
-            ip: &f.dst_ip,
-            identity: f.dst_identity,
-            labels: &dst_l,
-            dns: &f.dst_dns,
-        },
-        ports: vec![(f.protocol.as_str(), f.dst_port)],
-        forwarded: f.verdict == Verdict::Forwarded,
-        dropped: matches!(f.verdict, Verdict::Dropped | Verdict::Error),
-        verdict: f.verdict.as_str(),
-        node: &f.node,
-        policies: &f.policies,
-        l7: &f.l7,
-    };
-    filter.matches_flow(&r)
-}
-
 /// What a flows table shows: the newest flows that pass its own filters (at
 /// most `shown`), and how many of the kept flows pass them.
 #[derive(Clone, Default)]
@@ -127,9 +69,13 @@ impl PartialEq for Rows {
 /// The rows of `pool` (already filtered and scoped by the store) that a
 /// table with `f` shows. Only cheap checks are left for here.
 pub fn table_rows(pool: &VecDeque<Flow>, f: FlowFilters) -> Rows {
-    let (verdict, hide, shown) = (f.verdict.get(), f.hide_replies.get(), f.shown.get());
+    pick_rows(pool, f.verdict.get(), f.hide_replies.get(), f.shown.get())
+}
+
+/// A flow that may or may not be a reply isn't hidden.
+fn pick_rows(pool: &VecDeque<Flow>, verdict: VerdictFilter, hide_replies: bool, shown: usize) -> Rows {
     let mut rows = Rows::default();
-    for e in pool.iter().filter(|e| !(hide && e.is_reply)) {
+    for e in pool.iter().filter(|e| !(hide_replies && e.is_reply == Some(true))) {
         let pass = match verdict {
             VerdictFilter::Dropped => matches!(e.verdict, Verdict::Dropped | Verdict::Error),
             VerdictFilter::Forwarded => e.verdict == Verdict::Forwarded,
@@ -265,6 +211,43 @@ pub fn KeepSelect() -> impl IntoView {
                 .map(|&n| view! { <option value=n.to_string()>{format!("Keep {}", fmt_thousands(n))}</option> })
                 .collect_view()}
         </select>
+    }
+}
+
+/// Says how many flows are missing from a table, when there are any: the
+/// server sends a sample when there are too many, and Hubble can lose some.
+/// `scoped`: the table follows the selection on the map.
+#[component]
+pub fn SkippedBadge(#[prop(optional)] scoped: bool) -> impl IntoView {
+    let ctx = use_ctx();
+    let counts = Memo::new(move |_| ctx.store.with(|s| (s.skipped(scoped), s.lost())));
+    move || {
+        let (skipped, lost) = counts.get();
+        let badge = |text: String, title: &'static str| {
+            view! {
+                <span class="badge warn" title=title>
+                    {text}
+                </span>
+            }
+        };
+        view! {
+            {(skipped > 0)
+                .then(|| {
+                    badge(
+                        format!("{} skipped", fmt_count(skipped as usize)),
+                        "Too many flows to send them all: this many that belong in this table are missing. \
+                        A filter, or a node selected on the map, picks from every flow, not from the sample.",
+                    )
+                })}
+            {(lost > 0)
+                .then(|| {
+                    badge(
+                        format!("{} lost by Hubble", fmt_count(lost as usize)),
+                        "Hubble dropped these events before wirepulse got them. A bigger \
+                        hubble-event-queue-size or hubble-event-buffer-capacity helps.",
+                    )
+                })}
+        }
     }
 }
 
@@ -432,7 +415,7 @@ pub fn FlowTable(rows: Memo<Rows>, filters: FlowFilters) -> impl IntoView {
                             let id = f.id;
                             let cells = cols.iter().map(|&c| cell(ctx, c, &f)).collect_view();
                             let dropped = matches!(f.verdict, Verdict::Dropped | Verdict::Error);
-                            let reply = f.is_reply;
+                            let reply = f.is_reply == Some(true);
                             view! {
                                 <tr
                                     class:dropped=dropped
@@ -589,7 +572,7 @@ fn detail_view(ctx: Ctx, d: FlowDetail, partial: bool) -> impl IntoView {
         <div class="fd-summary">
             <span class=format!("pill v-{}", e.verdict.as_str())>{e.verdict.as_str()}</span>
             <span class="mono muted">{fmt_time(e.time_ms)}</span>
-            {e.is_reply.then(|| view! { <span class="badge">"reply"</span> })}
+            {(e.is_reply == Some(true)).then(|| view! { <span class="badge">"reply"</span> })}
             {d.encrypted.then(|| view! { <span class="badge">"encrypted"</span> })}
         </div>
         {endpoint_section(ctx, "Source", d.source, "from:")}
@@ -690,6 +673,7 @@ pub fn FlowsTab() -> impl IntoView {
                 >
                     "Clear"
                 </button>
+                <SkippedBadge />
                 <span class="muted">
                     {move || {
                         rows.with(|r| {
@@ -724,5 +708,75 @@ pub fn PauseButton() -> impl IntoView {
         >
             {move || if ctx.paused.get() { "Resume" } else { "Pause" }}
         </button>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool() -> VecDeque<Flow> {
+        let f = |id, verdict, is_reply, l7: &str| {
+            Arc::new(FlowEvent { id, verdict, is_reply, l7: l7.into(), ..Default::default() })
+        };
+        [
+            f(5, Verdict::Forwarded, Some(false), "HTTP GET / 200"),
+            f(4, Verdict::Dropped, None, ""),
+            f(3, Verdict::Forwarded, Some(true), ""),
+            f(2, Verdict::Error, None, ""),
+            f(1, Verdict::Forwarded, None, ""),
+        ]
+        .into()
+    }
+
+    #[test]
+    fn rows_of_a_table() {
+        let ids = |verdict, hide, shown| {
+            let r = pick_rows(&pool(), verdict, hide, shown);
+            (r.flows.iter().map(|f| f.id).collect::<Vec<_>>(), r.total)
+        };
+        assert_eq!(ids(VerdictFilter::All, false, 10), (vec![5, 4, 3, 2, 1], 5));
+        assert_eq!(ids(VerdictFilter::All, true, 10), (vec![5, 4, 2, 1], 4), "unknown isn't a reply");
+        assert_eq!(ids(VerdictFilter::Dropped, true, 10), (vec![4, 2], 2), "errors are drops");
+        assert_eq!(ids(VerdictFilter::Forwarded, true, 1), (vec![5], 2), "counts what it doesn't show");
+        assert_eq!(ids(VerdictFilter::L7, true, 10), (vec![5], 1));
+    }
+
+    #[test]
+    fn the_same_rows_are_the_same_flows() {
+        let p = pool();
+        let rows = |p: &VecDeque<Flow>| pick_rows(p, VerdictFilter::All, false, 10);
+        assert!(rows(&p) == rows(&p));
+        assert!(rows(&p) != rows(&pool()), "equal flows, but not these");
+    }
+
+    #[test]
+    fn icons_for_endpoints() {
+        assert_eq!(kind_for_endpoint("shop/web-1", "Deployment/web"), "Deployment");
+        assert_eq!(kind_for_endpoint("reserved:world", ""), "world");
+        assert_eq!(kind_for_endpoint("node:cp-1", ""), ROLE_NODE);
+        assert_eq!(kind_for_endpoint("shop/identity:5", ""), "unknown");
+        assert_eq!(kind_for_endpoint("shop/identity:5", "StatefulSet/db"), "StatefulSet");
+    }
+
+    #[test]
+    fn details_from_the_row_alone() {
+        let ix = EpIndex {
+            labels: [("shop/web-1".to_string(), vec!["k8s:app=web".to_string()])].into(),
+            ..Default::default()
+        };
+        let e = FlowEvent {
+            source: "shop/web-1".into(),
+            destination: "reserved:world".into(),
+            dst_dns: "api.stripe.com".into(),
+            policies: vec!["shop/egress".into(), "deny shop/lockdown".into()],
+            ..Default::default()
+        };
+        let d = partial_detail(&e, &ix);
+        assert_eq!((d.source.namespace.as_str(), d.source.pod.as_str()), ("shop", "web-1"));
+        assert_eq!(d.source.labels, ["k8s:app=web"]);
+        assert_eq!((d.destination.pod.as_str(), d.destination.labels[0].as_str()), ("", "reserved:world"));
+        assert_eq!(d.destination.names, ["api.stripe.com"]);
+        assert_eq!((d.allowed_by, d.denied_by), (vec!["shop/egress".to_string()], vec!["shop/lockdown".to_string()]));
     }
 }

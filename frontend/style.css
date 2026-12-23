@@ -97,6 +97,7 @@ select { padding: 6px 8px; background: var(--panel); border: 1px solid var(--bor
 .badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
 .badge.demo { color: var(--warn); border-color: var(--warn); }
 .badge.bad { color: var(--bad); border-color: var(--bad); }
+.badge.warn { color: var(--warn); border-color: var(--warn); cursor: help; }
 
 /* Map */
 .map-body { display: flex; flex-direction: column; }

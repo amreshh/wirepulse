@@ -1,8 +1,8 @@
 //! Flows kept in the browser.
 //!
-//! The server streams every flow in the cluster. In a plain "newest N" buffer
-//! the rest of the cluster would push a quiet pod's flows out within seconds,
-//! so the store keeps up to three pools, each of the newest `limit` flows of
+//! The server streams the cluster's flows (a sample of them, when there are
+//! too many). In a plain "newest N" buffer the rest of the cluster would push
+//! a quiet pod's flows out within seconds, so the store keeps up to three pools, each of the newest `limit` flows of
 //! its kind:
 //!
 //! - every flow;
@@ -13,11 +13,11 @@
 //! Only flows of the same pool push its oldest ones out, so a filtered table
 //! keeps its flows however busy the rest of the cluster is. Each flow is
 //! checked once, as it arrives. When the filter or the selection changes, the
-//! pool picks again from the flows it holds and the newest flows.
+//! pool picks again from the flows it holds and the newest flows, and the
+//! server sends the matching ones it still has (`ws::watch`).
 
-use crate::app::EpIndex;
-use crate::flows::{flow_matches, Scope};
 use common::filter::Filter;
+use common::flow::{flow_matches, EpIndex, Scope, Skipped};
 use common::FlowEvent;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -49,6 +49,11 @@ pub struct FlowStore {
     /// The server restarted while the tables were paused: the pools hold the
     /// old run's ids, so they start over with the next flows.
     stale: bool,
+    /// Flows up to this id were cleared, and don't come back.
+    cleared: u64,
+    /// What the server didn't send, since the filter or the selection last
+    /// changed or the tables were cleared.
+    skipped: Skipped,
 }
 
 impl FlowStore {
@@ -115,15 +120,17 @@ impl FlowStore {
         }
     }
 
-    /// Flows older than the newest one here (from `/api/flows`, oldest
-    /// first), after the limit went up: they fill the pools they belong to.
+    /// Flows older than the newest one here, oldest first: from `/api/flows`
+    /// after the limit went up, or what the server found for a new filter or
+    /// selection. They fill the pools they belong to.
     pub fn backfill(&mut self, flows: Vec<FlowEvent>, ix: &EpIndex) {
         if self.stale {
             return;
         }
         // Newer ones come through the stream; taking them here too would
         // make them repeats there.
-        let older: VecDeque<Flow> = flows.into_iter().rev().filter(|f| f.id <= self.newest).map(Arc::new).collect();
+        let known = self.cleared + 1..=self.newest;
+        let older: VecDeque<Flow> = flows.into_iter().rev().filter(|f| known.contains(&f.id)).map(Arc::new).collect();
         self.all = pick(&self.all, &older, self.limit, |_, _, _| true);
         let filter = &self.filter;
         let passes = |f: &Flow| filter.is_empty() || flow_matches(filter, ix, f);
@@ -140,6 +147,9 @@ impl FlowStore {
     /// (`ix`) only adds the flows that match now.
     pub fn set_filter(&mut self, filter: Filter, ix: &EpIndex) {
         let same = filter == self.filter;
+        if !same {
+            self.skipped = Skipped::default();
+        }
         self.filter = filter;
         let f = &self.filter;
         if !f.is_empty() {
@@ -154,6 +164,9 @@ impl FlowStore {
     /// map changed) only adds flows.
     pub fn set_scope(&mut self, scope: Option<Scope>, ix: &EpIndex) {
         let same = matches!((&self.scope, &scope), (Some(a), Some(b)) if a.key == b.key);
+        if !same && (self.scope.is_some() || scope.is_some()) {
+            self.skipped = Skipped::default();
+        }
         self.scope = scope;
         self.repick_scope(!same, ix);
     }
@@ -179,8 +192,40 @@ impl FlowStore {
         }
     }
 
+    /// Adds to what the server didn't send. A server that has no filter from
+    /// this page can only tell how many flows there were in all.
+    pub fn count_skipped(&mut self, n: &Skipped) {
+        let s = &mut self.skipped;
+        s.total += n.total;
+        s.matching = Some(s.matching.unwrap_or(0) + n.matching.unwrap_or(n.total));
+        s.scoped = Some(s.scoped.unwrap_or(0) + n.scoped.or(n.matching).unwrap_or(n.total));
+        s.unchecked += n.unchecked;
+        s.lost += n.lost;
+    }
+
+    /// How many flows are missing from the filtered table, or from the
+    /// selection's (`scoped`).
+    pub fn skipped(&self, scoped: bool) -> u64 {
+        let s = &self.skipped;
+        let known = if scoped && self.scope.is_some() {
+            s.scoped.unwrap_or(0)
+        } else if self.filter.is_empty() {
+            s.total
+        } else {
+            s.matching.unwrap_or(0)
+        };
+        known + s.unchecked
+    }
+
+    /// Events Hubble lost before the server got them.
+    pub fn lost(&self) -> u64 {
+        self.skipped.lost
+    }
+
     /// Empties the pools. Flows already seen still count as repeats.
     pub fn clear(&mut self) {
+        self.cleared = self.newest;
+        self.skipped = Skipped::default();
         self.all.clear();
         self.matching.clear();
         self.scoped.clear();
@@ -189,6 +234,7 @@ impl FlowStore {
     fn restart(&mut self) {
         self.clear();
         self.newest = 0;
+        self.cleared = 0;
         self.stale = false;
     }
 
@@ -396,6 +442,49 @@ mod tests {
         assert_eq!(ids(s.filtered()), [100, 90, 80, 70, 60]);
         s.push(traffic(101, 1), &ix);
         assert_eq!(ids(s.all())[..2], [101, 100]);
+    }
+
+    #[test]
+    fn cleared_flows_stay_away() {
+        let ix = EpIndex::default();
+        let mut s = FlowStore::new(50);
+        s.push(traffic(1, 100), &ix);
+        s.clear();
+        s.push(traffic(101, 5), &ix);
+        s.set_filter(Filter::parse("pod=busybox"), &ix);
+        // The server searches its whole history for the new filter.
+        s.backfill(traffic(1, 105).into_iter().filter(|f| f.id % 5 == 0).collect(), &ix);
+        assert_eq!(ids(s.all()), [105, 104, 103, 102, 101]);
+        assert!(s.filtered().is_empty());
+        // A new run's ids start over.
+        s.set_instance(1, false);
+        s.set_instance(2, false);
+        s.push(traffic(1, 10), &ix);
+        s.set_limit(100);
+        s.backfill(traffic(1, 10), &ix);
+        assert_eq!(ids(s.filtered()), [10]);
+    }
+
+    #[test]
+    fn counts_what_was_skipped() {
+        let ix = EpIndex::default();
+        let mut s = FlowStore::new(10);
+        s.count_skipped(&Skipped { total: 100, unchecked: 5, lost: 2, ..Default::default() });
+        s.count_skipped(&Skipped { total: 10, ..Default::default() });
+        assert_eq!((s.skipped(false), s.skipped(true), s.lost()), (115, 115, 2));
+        // With a filter only the matching ones are missed.
+        s.set_filter(Filter::parse("pod=busybox"), &ix);
+        assert_eq!((s.skipped(false), s.lost()), (0, 0), "a new filter starts over");
+        s.count_skipped(&Skipped { total: 100, matching: Some(7), ..Default::default() });
+        assert_eq!(s.skipped(false), 7);
+        s.set_scope(Some(busybox()), &ix);
+        s.count_skipped(&Skipped { total: 100, matching: Some(7), scoped: Some(3), unchecked: 1, lost: 0 });
+        assert_eq!((s.skipped(false), s.skipped(true)), (8, 4));
+        // The same selection on a changed map carries on.
+        s.set_scope(Some(busybox()), &ix);
+        assert_eq!(s.skipped(true), 4);
+        s.clear();
+        assert_eq!(s.skipped(true), 0);
     }
 
     #[test]

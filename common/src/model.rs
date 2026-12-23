@@ -1,3 +1,4 @@
+use crate::flow::Skipped;
 use serde::{Deserialize, Serialize};
 
 /// Pseudo-namespace for `world`: everything outside the cluster.
@@ -187,8 +188,10 @@ pub struct FlowEvent {
     /// Policies that allowed or denied this flow, when Cilium reports them.
     #[serde(default)]
     pub policies: Vec<String>,
-    #[serde(default)]
-    pub is_reply: bool,
+    /// Whether this went from the server of the connection back to its
+    /// client. `None` when Hubble doesn't know, as for every drop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_reply: Option<bool>,
     /// DNS name of the destination when Cilium knows it (FQDN policies).
     #[serde(default)]
     pub dst_dns: String,
@@ -271,6 +274,7 @@ pub struct Status {
     pub demo: bool,
     pub hubble_connected: bool,
     pub k8s_connected: bool,
+    /// What is wrong right now, one problem per line.
     #[serde(default)]
     pub message: String,
     /// Changes every time the server starts (0 from servers that predate
@@ -285,7 +289,13 @@ pub struct Status {
 #[serde(tag = "type", content = "data")]
 pub enum ServerMsg {
     Graph(Graph),
+    /// New flows, oldest first.
     Flows(Vec<FlowEvent>),
+    /// Flows from the server's history that match what the page just started
+    /// watching (see [`crate::flow::Watch`]), oldest first. The page may have
+    /// some of them already.
+    Older(Vec<FlowEvent>),
+    Skipped(Skipped),
     Status(Status),
 }
 
@@ -306,20 +316,61 @@ impl PolicyKind {
     }
 }
 
+/// What a policy does to one direction of its pods' traffic. Policies add up:
+/// what this one doesn't allow, another one still can.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Direction {
+    /// Rules that allow something.
+    pub allow: u32,
+    pub deny: u32,
+    /// Traffic no policy allows is denied (default deny).
+    pub isolates: bool,
+    /// One of the rules allows everything.
+    pub allows_all: bool,
+}
+
+impl Direction {
+    /// `ingress: 2 allow, 1 deny`; `None` when the policy leaves the
+    /// direction (`name`) alone.
+    pub fn describe(&self, name: &str) -> Option<String> {
+        if *self == Self::default() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.allows_all {
+            parts.push("everything allowed".to_string());
+        } else if self.allow > 0 {
+            parts.push(format!("{} allow", self.allow));
+        } else if self.isolates {
+            parts.push("nothing allowed".to_string());
+        }
+        if self.deny > 0 {
+            parts.push(format!("{} deny", self.deny));
+        }
+        if !self.isolates {
+            parts.push("no default deny".to_string());
+        }
+        Some(format!("{name}: {}", parts.join(", ")))
+    }
+}
+
+/// A policy without its YAML, which `/api/policies/{key}` has.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PolicyInfo {
     pub kind: PolicyKind,
     /// `None` for cluster-wide policies.
     pub namespace: Option<String>,
     pub name: String,
-    pub ingress_rules: u32,
-    pub egress_rules: u32,
-    pub ingress_deny_rules: u32,
-    pub egress_deny_rules: u32,
+    pub ingress: Direction,
+    pub egress: Direction,
     /// Human-readable endpoint selector, e.g. `app=frontend, tier in (web)`.
     pub selector: String,
     /// Node ids (`namespace/pod`) the policy currently selects.
     pub selected: Vec<String>,
+    /// Pods the selector matches but the policy doesn't cover, because they
+    /// use their node's network: only host policies apply to those.
+    #[serde(default)]
+    pub host_network: Vec<String>,
     /// Policy selects nodes (host policy) rather than pods.
     #[serde(default)]
     pub host_policy: bool,
@@ -328,11 +379,13 @@ pub struct PolicyInfo {
     pub valid: Option<bool>,
     #[serde(default)]
     pub created: String,
-    /// Full object as YAML, without managedFields.
-    pub yaml: String,
+    /// `metadata.resourceVersion`: when it changes, so did the YAML.
+    #[serde(default)]
+    pub version: String,
 }
 
 impl PolicyInfo {
+    /// `CNP/shop/web`; `-` stands for the namespace of a cluster-wide policy.
     pub fn key(&self) -> String {
         format!("{}/{}/{}", self.kind.short(), self.namespace.as_deref().unwrap_or("-"), self.name)
     }
@@ -470,6 +523,19 @@ mod tests {
         assert!(is_unresolved("unknown"));
         assert!(!is_unresolved("flux-system/helm-controller-5d8f-x2k4q"));
         assert!(!is_unresolved("reserved:world"));
+    }
+
+    #[test]
+    fn directions() {
+        let d = |allow, deny, isolates, allows_all| {
+            Direction { allow, deny, isolates, allows_all }.describe("ingress").unwrap_or_default()
+        };
+        assert_eq!(d(0, 0, false, false), "");
+        assert_eq!(d(0, 0, true, false), "ingress: nothing allowed");
+        assert_eq!(d(2, 0, true, false), "ingress: 2 allow");
+        assert_eq!(d(1, 0, true, true), "ingress: everything allowed");
+        assert_eq!(d(0, 1, true, false), "ingress: nothing allowed, 1 deny");
+        assert_eq!(d(1, 1, false, false), "ingress: 1 allow, 1 deny, no default deny");
     }
 
     #[test]
