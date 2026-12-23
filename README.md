@@ -145,15 +145,21 @@ kubectl -n kube-system port-forward svc/hubble-relay 4245:80
 cargo run --release -p backend -- --hubble-relay http://127.0.0.1:4245
 ```
 
-**In the cluster**: each release is published as
-`ghcr.io/amreshh/wirepulse:<version>`, or build your own:
+**In the cluster**:
 
 ```sh
-docker build -t <registry>/wirepulse:0.1.0 .
-docker push <registry>/wirepulse:0.1.0
-# set the image in deploy/wirepulse.yaml, then
 kubectl apply -f deploy/wirepulse.yaml
 kubectl -n wirepulse port-forward svc/wirepulse 8080:80
+```
+
+The manifest uses `ghcr.io/amreshh/wirepulse:latest`, the newest development
+build. Each release is published as `ghcr.io/amreshh/wirepulse:<version>`: pin
+one in `deploy/wirepulse.yaml` to stay on it. Or build your own, and set the
+image there:
+
+```sh
+docker build -t <registry>/wirepulse:<tag> .
+docker push <registry>/wirepulse:<tag>
 ```
 
 ## Settings
