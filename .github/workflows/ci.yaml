@@ -30,6 +30,9 @@ name: ci
 #   Changes to nothing but the docs (Markdown files and docs/) skip the tests,
 #   build and release once the rest has passed them. A pull request still runs
 #   the quick checks, the spell check among them (see plan).
+#   Changes to nothing but .github/ (and the docs) are checked and built like
+#   any other, but release nothing: the image would be the same. They're in
+#   the notes of the next release.
 #
 #   plan ─┬─ test ─────────┐
 #         ├─ lint ─────────┤               ┌─ release (main)
@@ -81,6 +84,8 @@ env:
   # The docs, as git pathspecs separated by spaces. Every other file is the
   # code, which the fingerprints in plan and build cover.
   DOCS: ":(exclude)*.md :(exclude)docs/"
+  # What isn't in the image either: with the docs, what releases nothing.
+  CI_FILES: ":(exclude).github/"
   # The crates the tests (and their coverage) cover: the test and cache jobs.
   TEST_PACKAGES: "-p backend -p common -p frontend"
   # cargo-llvm-cov, which measures the tests' coverage: a release binary,
@@ -98,7 +103,7 @@ jobs:
   #   rustfmt, clippy): the rest is quick, and the spell check covers the
   #   docs. Dependency review always runs.
   # - main runs no checks (its pull request did) and releases only when more
-  #   than the docs changed since the last release.
+  #   than the docs and .github/ (CI_FILES) changed since the last release.
   # Manual runs and tags always run everything.
   plan:
     runs-on: ubuntu-24.04
@@ -108,6 +113,7 @@ jobs:
     outputs:
       version: ${{ steps.next.outputs.version }}
       previous: ${{ steps.next.outputs.previous }}
+      cache: ${{ steps.next.outputs.cache }}
       key: ${{ steps.code.outputs.key }}
       tested: ${{ steps.tested.outputs.cache-hit }}
     steps:
@@ -157,6 +163,14 @@ jobs:
           read -ra docs <<< "$DOCS"
           if [ -n "$last" ] && git diff --quiet "$last" HEAD -- . "${docs[@]}"; then
             echo "Only the docs changed since $last, nothing to release"
+            exit 0
+          fi
+          # Also without a release: a new version of an action, or a change to
+          # what the jobs compile, can miss the Rust caches.
+          echo "cache=true" >> "$GITHUB_OUTPUT"
+          read -ra ci_files <<< "$CI_FILES"
+          if [ -n "$last" ] && git diff --quiet "$last" HEAD -- . "${docs[@]}" "${ci_files[@]}"; then
+            echo "Only the docs and .github/ changed since $last, nothing to release"
             exit 0
           fi
           if [ -z "$last" ]; then
@@ -736,17 +750,17 @@ jobs:
             --title "$VERSION" \
             "${notes[@]}"
 
-  # main, after a merge with something to release: compiles what pull requests
-  # compile, for the Rust caches they restore: the test job's (built for the
-  # coverage) and lint's clippy's. The only jobs that save them (see Caches at
-  # the top). Most merges change neither the dependencies nor the toolchain,
-  # which the caches are keyed on: then the entry is already there, is only
-  # looked up and nothing is compiled. Otherwise everything is, as a pull
-  # request without a cache would. Not a check: if it fails, the release still
-  # goes out and pull requests compile what's missing.
+  # main, after a merge that changed more than the docs: compiles what pull
+  # requests compile, for the Rust caches they restore: the test job's (built
+  # for the coverage) and lint's clippy's. The only jobs that save them (see
+  # Caches at the top). Most merges change neither the dependencies nor the
+  # toolchain, which the caches are keyed on: then the entry is already there,
+  # is only looked up and nothing is compiled. Otherwise everything is, as a
+  # pull request without a cache would. Not a check: if it fails, the release
+  # still goes out and pull requests compile what's missing.
   cache:
     needs: plan
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.version != ''
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.cache == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     continue-on-error: true
