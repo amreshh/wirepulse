@@ -43,7 +43,7 @@ pub struct AggNode {
     pub internal_flows: f32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AggEdge {
     pub source: String,
     pub target: String,

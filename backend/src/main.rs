@@ -2,10 +2,12 @@ mod api;
 mod config;
 mod demo;
 mod endpoints;
+mod feed;
 mod flows;
 mod hosts;
 mod hubble;
 mod k8s;
+mod memory;
 mod nodes;
 mod policy;
 mod proto;
@@ -60,7 +62,8 @@ struct Args {
 
     /// Flows the server keeps in full: how far back the flow details panel
     /// reaches, and how many flows a page can start with. Each takes a few
-    /// KB (most of it the endpoints' labels).
+    /// KB (most of it the endpoints' labels). In a container it's cut to what
+    /// fits in half of the memory limit.
     #[arg(
         long,
         env = "WIREPULSE_FLOW_HISTORY",
@@ -79,7 +82,16 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
-    let state = state::AppState::new(args.demo, args.flow_history);
+    let budget = memory::history_budget();
+    let history = memory::fit(args.flow_history, budget);
+    if history < args.flow_history {
+        warn!(
+            asked = args.flow_history,
+            keeping = history,
+            "--flow-history needs more than half of the memory limit; raise the limit to keep more"
+        );
+    }
+    let state = state::AppState::with_budget(args.demo, history, budget);
 
     if args.demo {
         info!("demo mode: serving a synthetic cluster");
@@ -101,7 +113,7 @@ async fn main() -> anyhow::Result<()> {
             Err(e) => {
                 // Flows still work without the API server; pods then come from flows only.
                 warn!(error = %e, "no Kubernetes client; policies, config and idle pods unavailable");
-                state.update_status(|s| s.message = format!("kubernetes: {e}"));
+                state.update_health(|h| h.problem(state::Source::Kubernetes, format!("kubernetes: {e}")));
             }
         }
         tokio::spawn(hubble::run(args.hubble_relay.clone(), state.clone()));

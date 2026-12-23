@@ -3,6 +3,9 @@
 #   kubectl apply -f deploy/wirepulse.yaml
 #   kubectl -n wirepulse port-forward svc/wirepulse 8080:80
 #
+# There is no login, so the NetworkPolicy below lets no other pod in. Behind
+# an Ingress, allow its controller there.
+#
 # Set the image to wherever you pushed it, and HUBBLE_RELAY_ADDR / the
 # kube-system Role below if Cilium lives in another namespace.
 ---
@@ -122,6 +125,10 @@ spec:
             # are refused (port-forward needs nothing). See README "Access".
             # - name: WIREPULSE_ALLOWED_HOSTS
             #   value: wirepulse.example.com
+            # Flows kept in full, about 3 KB each. They get at most half of
+            # the memory limit below: raise that too for a long history.
+            # - name: WIREPULSE_FLOW_HISTORY
+            #   value: "50000"
           ports:
             - name: http
               containerPort: 8080
@@ -139,6 +146,31 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+---
+# wirepulse has no login: whoever reaches it sees the cluster's flows, policies
+# and Cilium config. So nothing in the cluster may connect to it. A port-forward
+# still works (it doesn't go over the pod network), and so do the kubelet's
+# probes, which Cilium allows from the pod's own node by default.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: wirepulse
+  namespace: wirepulse
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: wirepulse
+  policyTypes: ["Ingress"]
+  ingress: []
+  # Behind an Ingress (with authentication in front, see README "Access"),
+  # allow only its controller, for example:
+  # ingress:
+  #   - from:
+  #       - namespaceSelector:
+  #           matchLabels:
+  #             kubernetes.io/metadata.name: ingress-nginx
+  #     ports:
+  #       - port: http
 ---
 apiVersion: v1
 kind: Service

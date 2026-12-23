@@ -1,13 +1,40 @@
-//! Live updates from the backend over a WebSocket, with reconnect.
+//! Live updates from the backend over a WebSocket, with reconnect. The page
+//! tells the server which flows it's looking for, and gets those first.
 
 use crate::app::Ctx;
 use crate::store::FlowStore;
 use crate::util::{set_timeout, window};
+use common::flow::{ClientMsg, Watch, MAX_CLIENT_MESSAGE};
 use common::ServerMsg;
 use leptos::prelude::*;
+use send_wrapper::SendWrapper;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::{MessageEvent, WebSocket};
+
+/// The message for `w`. A selection too big for the server to take is left
+/// out: the traffic panel then shows what it finds in the sample.
+fn encode(mut w: Watch) -> Option<String> {
+    let text = serde_json::to_string(&ClientMsg::Watch(w.clone())).ok()?;
+    if text.len() <= MAX_CLIENT_MESSAGE {
+        return Some(text);
+    }
+    w.scope = None;
+    serde_json::to_string(&ClientMsg::Watch(w)).ok().filter(|t| t.len() <= MAX_CLIENT_MESSAGE)
+}
+
+/// Tells the server about the filter, the selection on the map and the "Keep"
+/// setting: on every connection, and whenever they change.
+pub fn watch(ctx: Ctx, keep: Memo<usize>) {
+    let wanted = Memo::new(move |_| Watch { filter: ctx.filter.get(), scope: ctx.scope.get(), keep: keep.get() });
+    Effect::new(move |_| {
+        let Some(ws) = ctx.socket.get() else { return };
+        if let Some(text) = encode(wanted.get()) {
+            // A closing socket refuses; the next one gets it all again.
+            let _ = ws.send_with_str(&text);
+        }
+    });
+}
 
 pub fn connect(ctx: Ctx) {
     let loc = window().location();
@@ -24,8 +51,10 @@ pub fn connect(ctx: Ctx) {
         return;
     };
 
+    let opened = SendWrapper::new(ws.clone());
     let on_open = Closure::<dyn FnMut()>::new(move || {
         ctx.connected.set(true);
+        ctx.socket.set(Some(opened.clone()));
         // A server too old to say which run it is may have restarted, and
         // then the kept flows' ids name other flows: start over.
         if ctx.store.with_untracked(FlowStore::run_unknown) {
@@ -53,11 +82,21 @@ pub fn connect(ctx: Ctx) {
                 }
                 ctx.index.with_untracked(|ix| ctx.store.update(|s| s.push(batch, ix)));
             }
+            // These are older than what the tables have, paused or not.
+            Ok(ServerMsg::Older(flows)) => {
+                ctx.index.with_untracked(|ix| ctx.store.update(|s| s.backfill(flows, ix)));
+            }
+            Ok(ServerMsg::Skipped(n)) => {
+                if !ctx.paused.get_untracked() {
+                    ctx.store.update(|s| s.count_skipped(&n));
+                }
+            }
             Err(err) => leptos::logging::warn!("bad message: {err}"),
         }
     });
     let on_close = Closure::<dyn FnMut()>::new(move || {
         ctx.connected.set(false);
+        ctx.socket.set(None);
         set_timeout(move || connect(ctx), 2000);
     });
 
@@ -68,4 +107,27 @@ pub fn connect(ctx: Ctx) {
     on_open.forget();
     on_message.forget();
     on_close.forget();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::flow::Scope;
+
+    #[test]
+    fn a_huge_selection_is_left_out() {
+        let scope = |n: usize| Scope {
+            key: "policy|x".into(),
+            label: "x".into(),
+            ids: (0..n).map(|i| format!("namespace/some-deployment-7d9f8b6c5d-{i}")).collect(),
+            peer: None,
+        };
+        let watch = |n| Watch { filter: "ns=a".into(), scope: Some(scope(n)), keep: 5000 };
+        let decode = |w| match serde_json::from_str(&encode(w).unwrap()).unwrap() {
+            ClientMsg::Watch(w) => w,
+        };
+        assert_eq!(decode(watch(1000)), watch(1000));
+        assert_eq!(decode(watch(50_000)), Watch { scope: None, ..watch(0) });
+        assert!(encode(Watch { filter: "x".repeat(MAX_CLIENT_MESSAGE), ..Watch::default() }).is_none());
+    }
 }

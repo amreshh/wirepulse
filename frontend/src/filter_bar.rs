@@ -224,6 +224,16 @@ pub fn FilterBar() -> impl IntoView {
         }
     };
 
+    let on_blur = move |_: web_sys::FocusEvent| {
+        // Also fires when the box goes away with its tab, and then there's
+        // nothing left to read.
+        let Some(d) = draft.try_get_untracked() else { return };
+        focused.set(false);
+        if !d.trim().is_empty() && !d.ends_with('=') {
+            commit(d);
+        }
+    };
+
     view! {
         <div class="filter-wrap">
             <div
@@ -287,13 +297,7 @@ pub fn FilterBar() -> impl IntoView {
                     }
                     on:keydown=on_key
                     on:focus=move |_| focused.set(true)
-                    on:blur=move |_| {
-                        focused.set(false);
-                        let d = draft.get_untracked();
-                        if !d.trim().is_empty() && !d.ends_with('=') {
-                            commit(d);
-                        }
-                    }
+                    on:blur=on_blur
                 />
                 {move || {
                     let list = suggestions.get();

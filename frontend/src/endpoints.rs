@@ -5,7 +5,7 @@ use crate::app::{load_endpoints, use_ctx, Ctx, Tab};
 use crate::filter_bar::FilterBar;
 use crate::flows::labels_view;
 use crate::icons;
-use crate::util::fmt_rate;
+use crate::util::{fmt_rate, get_yaml};
 use crate::widgets::SidePanel;
 use crate::yaml::Yaml;
 use common::aggregate::kind_of_workload;
@@ -343,11 +343,7 @@ fn EndpointDetail(open: RwSignal<Option<String>>, traffic: Memo<Traffic>) -> imp
         yaml.set(None);
         let Some((ns, name)) = id.split_once('/').map(|(a, b)| (a.to_string(), b.to_string())) else { return };
         spawn_local(async move {
-            let r = gloo_net::http::Request::get(&format!("/api/endpoints/{ns}/{name}")).send().await;
-            let text = match r {
-                Ok(r) if r.ok() => r.text().await.unwrap_or_default(),
-                _ => "# not available".into(),
-            };
+            let text = get_yaml(&format!("/api/endpoints/{ns}/{name}")).await;
             if open.get_untracked() == Some(id) {
                 yaml.set(Some(text));
             }

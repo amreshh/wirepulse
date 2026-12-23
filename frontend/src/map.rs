@@ -1,11 +1,11 @@
 //! Global map tab: toolbar, view options, canvas, details panel and the
 //! traffic panel underneath.
 
-use crate::app::{use_ctx, Ctx, EpIndex, Tab};
+use crate::app::{use_ctx, Ctx, Tab};
 use crate::filter_bar::FilterBar;
 use crate::flows::{
     table_rows, ColumnsMenu, FlowDetailPanel, FlowFilterControls, FlowFilters, FlowTable, KeepSelect, PauseButton,
-    Scope,
+    SkippedBadge,
 };
 use crate::icons;
 use crate::scene::{self, Scene, SceneInput};
@@ -14,6 +14,7 @@ use crate::util::{fmt_count, fmt_rate, namespace_of, short_name, viewport, windo
 use crate::widgets::{grip, Dropdown, MIN_PANEL};
 use common::aggregate::{aggregate, group_id, AggEdge, AggGraph, Level};
 use common::filter::{EndpointRef, Filter, FlowRef};
+use common::flow::{EpIndex, Scope};
 use common::layout::{Arrangement, Container, NodeStyle};
 use common::{is_unresolved, node_of, Graph, Node, NodeKind, PolicyInfo};
 use leptos::prelude::*;
@@ -739,9 +740,10 @@ fn TrafficPanel(agg: Memo<AggGraph>) -> impl IntoView {
         })
     });
     // The store keeps the selection's flows apart, so the rest of the
-    // cluster doesn't push them out.
+    // cluster doesn't push them out, and the server sends them first.
     Effect::new(move |_| {
         let scope = scope.get();
+        ctx.scope.set(scope.clone());
         ctx.index.with_untracked(|ix| ctx.store.update(|s| s.set_scope(scope, ix)));
     });
     let rows = Memo::new(move |_| ctx.store.with(|s| table_rows(s.scoped(), filters)));
@@ -859,6 +861,7 @@ fn TrafficPanel(agg: Memo<AggGraph>) -> impl IntoView {
                                     <ColumnsMenu />
                                     <KeepSelect />
                                     <PauseButton />
+                                    <SkippedBadge scoped=true />
                                 }
                             })
                     }}
@@ -992,4 +995,105 @@ fn agg_kind(ctx: Ctx, id: &str) -> String {
             .map(|n| common::aggregate::kind_of_workload(&n.workload).to_string())
             .unwrap_or_else(|| "Pod".into())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::Edge;
+
+    fn pod(id: &str, workload: &str, ip: &str) -> Node {
+        let (namespace, name) = id.split_once('/').unwrap();
+        Node {
+            id: id.into(),
+            kind: NodeKind::Pod,
+            namespace: namespace.into(),
+            name: name.into(),
+            workload: workload.into(),
+            node_name: String::new(),
+            ip: ip.into(),
+            phase: "Running".into(),
+        }
+    }
+
+    fn edge(source: &str, target: &str, port: &str, total_drops: u64, idle_secs: u32) -> Edge {
+        Edge {
+            source: source.into(),
+            target: target.into(),
+            flows_per_sec: 0.0,
+            drops_per_sec: 0.0,
+            total_flows: 1,
+            total_drops,
+            ports: vec![port.into()],
+            idle_secs,
+        }
+    }
+
+    /// Two connected pairs, and a pod without traffic.
+    fn graph() -> Graph {
+        Graph {
+            nodes: vec![
+                pod("shop/web-1", "Deployment/web", "10.0.0.1"),
+                pod("shop/db-0", "StatefulSet/db", "10.0.0.2"),
+                pod("pay/api-1", "Deployment/api", "10.0.0.3"),
+                pod("pay/idle-1", "Deployment/idle", "10.0.0.4"),
+            ],
+            edges: vec![
+                edge("shop/web-1", "shop/db-0", "TCP/5432", 0, 0),
+                edge("shop/web-1", "pay/api-1", "TCP/8080", 3, 10),
+            ],
+            generated_at_ms: 7,
+        }
+    }
+
+    /// The ids and the number of connections `filter` leaves.
+    fn filtered(filter: &str) -> (Vec<String>, usize) {
+        let ix = EpIndex {
+            labels: [("pay/idle-1".to_string(), vec!["k8s:app=idle".to_string()])].into(),
+            identity: [("shop/db-0".to_string(), 42)].into(),
+        };
+        let g = filter_graph(&graph(), &Filter::parse(filter), &ix);
+        (g.nodes.into_iter().map(|n| n.id).collect(), g.edges.len())
+    }
+
+    #[test]
+    fn the_filter_leaves_matching_connections() {
+        assert_eq!(filtered("").0.len(), 4);
+        assert_eq!(filtered("port=5432"), (vec!["shop/web-1".into(), "shop/db-0".into()], 1));
+        assert_eq!(filtered("from:ns=shop to:ns=pay").1, 1);
+        assert_eq!(filtered("identity=42").1, 1);
+        assert_eq!(filtered("ip=10.0.0.3").1, 1);
+        assert_eq!(filtered("verdict=dropped"), (vec!["shop/web-1".into(), "pay/api-1".into()], 1));
+    }
+
+    #[test]
+    fn pods_without_traffic_show_when_the_filter_is_about_endpoints() {
+        assert_eq!(filtered("label=app=idle"), (vec!["pay/idle-1".into()], 0));
+        assert!(filtered("ns=pay").0.contains(&"pay/idle-1".to_string()));
+        // Not when it's about flows: it has none.
+        assert!(!filtered("ns=pay port=8080").0.contains(&"pay/idle-1".to_string()));
+    }
+
+    #[test]
+    fn old_drops_no_longer_match() {
+        let mut g = graph();
+        g.edges[1].idle_secs = 60;
+        assert!(filter_graph(&g, &Filter::parse("verdict=dropped"), &EpIndex::default()).edges.is_empty());
+    }
+
+    #[test]
+    fn filters_for_map_nodes() {
+        let f = |id, level| flow_filter_for(id, level, "web", "shop");
+        assert_eq!(f("shop/web-1", Level::Pod), "pod=shop/web-1");
+        assert_eq!(f("shop/Deployment/web", Level::Workload), "ns=shop workload=web");
+        assert_eq!(f("ns:shop", Level::Namespace), "ns=shop");
+        for level in [Level::Pod, Level::Workload, Level::Namespace] {
+            assert_eq!(f("reserved:world", level), "pod=reserved:world");
+            assert_eq!(f("node:cp-1", level), "pod=node:cp-1");
+        }
+        // Each of them is a filter that parses.
+        for text in ["pod=shop/web-1", "ns=shop workload=web", "pod=node:cp-1", &f("identity:5", Level::Pod)] {
+            assert!(Filter::parse(text).errors.is_empty(), "{text}");
+        }
+    }
 }

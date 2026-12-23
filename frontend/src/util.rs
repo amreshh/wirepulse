@@ -1,5 +1,6 @@
 //! Small browser helpers and formatting.
 
+use leptos::prelude::{GetValue, SetValue, StoredValue};
 use serde::de::DeserializeOwned;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -26,6 +27,38 @@ pub async fn get_json<T: DeserializeOwned>(path: &str) -> Result<T, String> {
         return Err(format!("{path}: HTTP {}", r.status()));
     }
     r.json::<T>().await.map_err(|e| e.to_string())
+}
+
+/// Like `get_json`, but `None` when the answer is still the one `etag` came
+/// with: then there's nothing to download, parse or redraw. `etag` starts out
+/// empty and follows the answers.
+pub async fn get_json_if_changed<T: DeserializeOwned>(
+    path: &str,
+    etag: StoredValue<String>,
+) -> Result<Option<T>, String> {
+    let known = etag.get_value();
+    let mut request = gloo_net::http::Request::get(path);
+    if !known.is_empty() {
+        request = request.header("If-None-Match", &known);
+    }
+    let r = request.send().await.map_err(|e| e.to_string())?;
+    if r.status() == 304 {
+        return Ok(None);
+    }
+    if !r.ok() {
+        return Err(format!("{path}: HTTP {}", r.status()));
+    }
+    let v = r.json::<T>().await.map_err(|e| e.to_string())?;
+    etag.set_value(r.headers().get("etag").unwrap_or_default());
+    Ok(Some(v))
+}
+
+/// An object's YAML from the server, or a comment that says there's none.
+pub async fn get_yaml(path: &str) -> String {
+    match gloo_net::http::Request::get(path).send().await {
+        Ok(r) if r.ok() => r.text().await.unwrap_or_default(),
+        _ => "# not available".into(),
+    }
 }
 
 /// `shop/web-7d9f-x2k` -> `web-7d9f-x2k`, `reserved:world` -> `world`.

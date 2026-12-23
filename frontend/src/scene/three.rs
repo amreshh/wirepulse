@@ -8,7 +8,7 @@
 //!
 //! The world uses y as "up"; the 2D layout's (x, y) becomes (x, z).
 
-use super::{lane, Scene, EDGE_DROP, EDGE_IDLE, EDGE_OK, EXTERNAL, FONT, HIGHLIGHT};
+use super::{lane, Scene, Size, EDGE_DROP, EDGE_IDLE, EDGE_OK, EXTERNAL, FONT, HIGHLIGHT};
 use crate::settings::LabelMode;
 use crate::util::hue;
 use common::aggregate::Level;
@@ -33,6 +33,30 @@ impl Default for Cam {
     fn default() -> Self {
         Self { target: (0.0, 0.0, 0.0), yaw: -0.55, pitch: 0.82, dist: 2000.0 }
     }
+}
+
+impl Cam {
+    /// Where `p` is on a canvas of this size; `None` behind the camera, or
+    /// right in front of it.
+    fn project(&self, (w, h): Size, p: V3) -> Option<Projected> {
+        let (x, y, z) = (p.0 - self.target.0, p.1 - self.target.1, p.2 - self.target.2);
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let x1 = x * cy - z * sy;
+        let z1 = x * sy + z * cy;
+        let y2 = cp * y + sp * z1;
+        let z2 = -sp * y + cp * z1;
+        let depth = self.dist + z2;
+        if depth < 20.0 {
+            return None;
+        }
+        let f = focal((w, h)) / depth;
+        Some(Projected { x: w / 2.0 + x1 * f, y: h / 2.0 - y2 * f, f, depth })
+    }
+}
+
+fn focal((w, h): Size) -> f64 {
+    w.min(h) * 1.2
 }
 
 /// A namespace drawn as a flat outline at height `y`.
@@ -120,24 +144,11 @@ impl Scene {
     }
 
     fn focal(&self) -> f64 {
-        self.size.0.min(self.size.1) * 1.2
+        focal(self.css_size())
     }
 
     fn project(&self, p: V3) -> Option<Projected> {
-        let c = &self.cam;
-        let (x, y, z) = (p.0 - c.target.0, p.1 - c.target.1, p.2 - c.target.2);
-        let (sy, cy) = c.yaw.sin_cos();
-        let (sp, cp) = c.pitch.sin_cos();
-        let x1 = x * cy - z * sy;
-        let z1 = x * sy + z * cy;
-        let y2 = cp * y + sp * z1;
-        let z2 = -sp * y + cp * z1;
-        let depth = c.dist + z2;
-        if depth < 20.0 {
-            return None;
-        }
-        let f = self.focal() / depth;
-        Some(Projected { x: self.size.0 / 2.0 + x1 * f, y: self.size.1 / 2.0 - y2 * f, f, depth })
+        self.cam.project(self.css_size(), p)
     }
 
     pub(super) fn fit3d(&mut self) {
@@ -573,5 +584,46 @@ impl Scene {
         }
         c.set_global_alpha(1.0);
         let _ = c.set_line_dash(&solid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: Size = (800.0, 600.0);
+
+    fn cam(yaw: f64, pitch: f64) -> Cam {
+        Cam { target: (10.0, 0.0, 5.0), yaw, pitch, dist: 1000.0 }
+    }
+
+    #[test]
+    fn the_target_is_in_the_middle() {
+        for (yaw, pitch) in [(0.0, 0.0), (1.2, 0.4), (-2.0, 1.5)] {
+            let p = cam(yaw, pitch).project(SIZE, (10.0, 0.0, 5.0)).unwrap();
+            assert!((p.x - 400.0).abs() < 1e-9 && (p.y - 300.0).abs() < 1e-9);
+            assert_eq!(p.depth, 1000.0);
+        }
+    }
+
+    #[test]
+    fn perspective() {
+        let c = cam(0.0, 0.0);
+        let at = |x, y, z| c.project(SIZE, (10.0 + x, y, 5.0 + z)).unwrap();
+        assert!(at(100.0, 0.0, 0.0).x > 400.0, "right is right");
+        assert!(at(0.0, 100.0, 0.0).y < 300.0, "up is up");
+        // Twice as far away, half the size.
+        let (near, far) = (at(100.0, 0.0, 0.0), at(100.0, 0.0, 1000.0));
+        assert!(((near.x - 400.0) - 2.0 * (far.x - 400.0)).abs() < 1e-9);
+        assert!((near.f - 2.0 * far.f).abs() < 1e-9);
+        assert!(c.project(SIZE, (10.0, 0.0, -1200.0)).is_none(), "behind the camera");
+    }
+
+    #[test]
+    fn from_above_height_does_not_show() {
+        let c = cam(0.3, std::f64::consts::FRAC_PI_2);
+        let (low, high) = (c.project(SIZE, (10.0, 0.0, 5.0)).unwrap(), c.project(SIZE, (10.0, 200.0, 5.0)).unwrap());
+        assert!((low.x - high.x).abs() < 1e-9 && (low.y - high.y).abs() < 1e-9);
+        assert!(high.depth < low.depth, "but it's closer");
     }
 }

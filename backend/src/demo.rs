@@ -2,7 +2,7 @@
 //!
 //! Demo data goes through the same code paths as real data: generated flows
 //! are ingested like Hubble flows, and demo policies and config are plain
-//! Kubernetes JSON objects parsed by `policy::parse_all` and `config::build_view`.
+//! Kubernetes JSON objects parsed by `policy::store` and `config::build_view`.
 
 use crate::proto::flow::Endpoint;
 use crate::state::{now_ms, AppState, Inventory};
@@ -380,7 +380,7 @@ fn event(cluster: &Cluster, rng: &mut Rng, pat: &Pattern, dns_query: &str) -> Ve
             l7_text.clone()
         },
         policies: if pat.policy.is_empty() { vec![] } else { vec![pat.policy.into()] },
-        is_reply: false,
+        is_reply: Some(false),
         dst_dns: pat.dns.into(),
         src_ip: src.ip.clone(),
         dst_ip: dst.ip.clone(),
@@ -438,7 +438,7 @@ fn event(cluster: &Cluster, rng: &mut Rng, pat: &Pattern, dns_query: &str) -> Ve
     e.dst_port = reply.destination.port;
     e.src_identity = reply.source.identity;
     e.dst_identity = reply.destination.identity;
-    e.is_reply = true;
+    e.is_reply = Some(true);
     e.l7 = String::new();
     e.latency_ms = 0.0;
     e.dst_dns = String::new();
@@ -462,9 +462,8 @@ pub async fn run(state: Arc<AppState>) {
     let objects = policies();
     let refresh = |state: &AppState, cluster: &Cluster| {
         let inv = cluster.inventory();
-        let policies = policy::parse_all(&objects, &inv.labels);
+        let policies = policy::store(state, objects.clone(), &inv);
         let eps = demo_endpoints(cluster, &policies);
-        *state.policies.write().unwrap() = policies;
         *state.inventory.write().unwrap() = inv;
         endpoints::store(state, "CiliumEndpoint (demo)", eps);
     };
@@ -531,12 +530,7 @@ fn demo_endpoints(
         for p in pods {
             let selected = |ingress: bool| {
                 policies.iter().any(|pol| {
-                    pol.selected.contains(&p.id)
-                        && if ingress {
-                            pol.ingress_rules + pol.ingress_deny_rules > 0
-                        } else {
-                            pol.egress_rules + pol.egress_deny_rules > 0
-                        }
+                    pol.selected.contains(&p.id) && if ingress { pol.ingress.isolates } else { pol.egress.isolates }
                 })
             };
             let worker = p.node_name.trim_start_matches("worker-");

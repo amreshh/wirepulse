@@ -2,7 +2,7 @@
 
 use crate::proto::flow::{self, layer4, layer7, Endpoint};
 use crate::proto::observer::{get_flows_response::ResponseTypes, observer_client::ObserverClient, GetFlowsRequest};
-use crate::state::{now_ms, AppState};
+use crate::state::{now_ms, AppState, Source};
 use common::{EndpointDetail, FlowDetail, FlowEvent, L7Detail, Verdict};
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,13 +38,13 @@ pub async fn run(addr: String, state: Arc<AppState>) {
         match stream(&addr, &state, &mut connected).await {
             Ok(()) => {
                 info!("hubble stream ended, reconnecting");
-                state.update_status(|s| s.hubble_connected = false);
+                state.update_health(|h| h.hubble_connected = false);
             }
             Err(e) => {
                 warn!(error = format!("{e:#}"), %addr, "hubble-relay unavailable");
-                state.update_status(|s| {
-                    s.hubble_connected = false;
-                    s.message = format!("hubble-relay ({addr}): {e:#}");
+                state.update_health(|h| {
+                    h.hubble_connected = false;
+                    h.problem(Source::Hubble, format!("hubble-relay ({addr}): {e:#}"));
                 });
             }
         }
@@ -72,9 +72,9 @@ async fn stream(addr: &str, state: &AppState, connected: &mut bool) -> anyhow::R
     let mut stream = client.get_flows(request(newest, now_ms())).await?.into_inner();
     *connected = true;
     info!(%addr, "connected to hubble-relay");
-    state.update_status(|s| {
-        s.hubble_connected = true;
-        s.message.clear();
+    state.update_health(|h| {
+        h.hubble_connected = true;
+        h.fixed(Source::Hubble);
     });
     while let Some(resp) = stream.message().await? {
         match resp.response_types {
@@ -83,6 +83,7 @@ async fn stream(addr: &str, state: &AppState, connected: &mut bool) -> anyhow::R
             Some(ResponseTypes::Flow(f)) => state.ingest(convert(&f)),
             Some(ResponseTypes::LostEvents(l)) => {
                 tracing::debug!(lost = l.num_events_lost, "hubble lost events");
+                state.hubble_lost(l.num_events_lost);
             }
             _ => {}
         }
@@ -371,7 +372,7 @@ pub fn convert(f: &flow::Flow) -> FlowDetail {
         direction: direction.into(),
         l7,
         policies,
-        is_reply: f.is_reply.unwrap_or(false),
+        is_reply: f.is_reply,
         dst_dns: destination.names.first().cloned().unwrap_or_default(),
         src_ip: ip.source.clone(),
         dst_ip: ip.destination.clone(),

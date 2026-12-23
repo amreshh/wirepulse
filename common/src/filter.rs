@@ -13,7 +13,8 @@
 //!   endpoint term to the source or the destination; without it either side
 //!   may match.
 //! - A leading `!` negates the term.
-//! - A bare word matches names, IPs, DNS names and L7 text.
+//! - A bare word matches names, IPs, DNS names and L7 text. So does anything
+//!   that only looks like a term: `to-do-api`, `/search?q=x`.
 //! - Terms of the same kind and side are OR-ed (`pod=a pod=b`), different
 //!   kinds are AND-ed, negated terms always apply.
 //!
@@ -177,6 +178,8 @@ fn parse_term(token: &str) -> Result<Term, String> {
         Some(r) => (true, r),
         None => (false, token),
     };
+    let word = rest;
+    let text = || Term { negate, side: Side::Either, kind: Kind::Text(word.to_lowercase()), raw: raw.clone() };
     let (side, rest) = if let Some(r) = rest.strip_prefix("from:").or_else(|| rest.strip_prefix("from-")) {
         (Side::From, r)
     } else if let Some(r) = rest.strip_prefix("to:").or_else(|| rest.strip_prefix("to-")) {
@@ -185,14 +188,23 @@ fn parse_term(token: &str) -> Result<Term, String> {
         (Side::Either, rest)
     };
     let Some((key, value)) = rest.split_once('=') else {
+        // Names can start with `from-` and `to-` too.
+        if word.starts_with("from-") || word.starts_with("to-") {
+            return Ok(text());
+        }
         if side != Side::Either {
             return Err("from:/to: needs a kind, e.g. from:pod=web".into());
         }
         if rest.is_empty() {
             return Err("empty term".into());
         }
-        return Ok(Term { negate, side, kind: Kind::Text(rest.to_lowercase()), raw });
+        return Ok(text());
     };
+    // Kinds are plain words. Anything else before the `=` is part of a text,
+    // such as a URL's query.
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Ok(text());
+    }
     if value.is_empty() {
         return Err(format!("{key}= needs a value"));
     }
@@ -449,6 +461,29 @@ mod tests {
         assert_eq!(f.terms[4].kind, Kind::Text("hello".into()));
         assert!(Filter::parse("from:port=80").errors.len() == 1);
         assert!(Filter::parse("ip=10.0.0.0/33").errors.len() == 1);
+    }
+
+    #[test]
+    fn words_that_look_like_terms_are_text() {
+        for (token, text) in [
+            ("to-do-api", "to-do-api"),
+            ("from-cache", "from-cache"),
+            ("!To-Do", "to-do"),
+            ("/search?q=x", "/search?q=x"),
+            ("to-do-api=1", "to-do-api=1"),
+            ("=x", "=x"),
+        ] {
+            let f = Filter::parse(token);
+            assert!(f.errors.is_empty(), "{token}: {:?}", f.errors);
+            assert_eq!(f.terms[0].kind, Kind::Text(text.into()), "{token}");
+            assert_eq!(f.terms[0].side, Side::Either, "{token}");
+            assert_eq!(f.terms[0].negate, token.starts_with('!'), "{token}");
+        }
+        // The Hubble CLI's spelling still works, and typos are still pointed out.
+        assert_eq!(Filter::parse("to-pod=db").terms[0].side, Side::To);
+        for bad in ["from:web", "to:", "to-prot=80", "junk=1", "pod="] {
+            assert_eq!(Filter::parse(bad).errors.len(), 1, "{bad}");
+        }
     }
 
     #[test]
